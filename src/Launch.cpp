@@ -269,23 +269,36 @@ namespace hyprspace::launch {
             reinterpret_cast<Fn>(destroyHook->m_original)(self, resource);
         }
 
+        bool awaitingWindow(const std::string& token) {
+            const auto launch = launches.find(token);
+            return launch != launches.end() && !launch->second.completed && launch->second.expires > Clock::now();
+        }
+
         void map(Desktop::View::CWindow* self) {
             using Fn = void (*)(Desktop::View::CWindow*);
             // Reading this exact process's environment does not consume the
             // next arbitrary window and does not affect existing processes.
-            const auto env      = self->getEnv();
-            const auto origin   = env.find("HYPRSPACE_SPACE_ID");
-            auto       originId = origin == env.end() ? "" : origin->second;
-            if (const auto token = env.find("HYPRSPACE_LAUNCH_TOKEN"); token != env.end())
-                if (const auto launch = launches.find(token->second); launch != launches.end()) {
-                    const auto capturedWorkspace = launch->second.context.workspace.lock();
-                    originId                     = capturedWorkspace ? spaces::owner(capturedWorkspace) : launch->second.context.space;
-                }
+            // Only a fresh launch, or an activation request for this surface,
+            // may map the window into a space other than the active one.
+            const auto  env       = self->getEnv();
+            const auto  variable  = env.find("HYPRSPACE_LAUNCH_TOKEN");
+            const auto  inherited = variable == env.end() ? std::string{} : variable->second;
+            const auto  surface   = self->wlSurface() ? self->wlSurface()->resource() : nullptr;
+            const auto  request   = std::ranges::find_if(pending, [&](const auto& entry) { return surface && entry.surface == surface; });
+            const auto  requested = request == pending.end() ? std::string{} : request->token;
+            const auto  token     = launchOriginToken(requested, inherited, awaitingWindow);
+            std::string originId;
+            if (const auto launch = launches.find(token); launch != launches.end()) {
+                const auto capturedWorkspace = launch->second.context.workspace.lock();
+                originId                     = capturedWorkspace ? spaces::owner(capturedWorkspace) : launch->second.context.space;
+            }
             spaces::CSpaceScope spaceScope(originId);
             reinterpret_cast<Fn>(mapHook->m_original)(self);
             const auto w = self->m_self.lock();
-            if (const auto it = env.find("HYPRSPACE_LAUNCH_TOKEN"); it != env.end())
-                place(it->second, w);
+            // When the surface's own activation request decided the window,
+            // an inherited launch must not claim it first.
+            if (!inherited.empty() && token != requested)
+                place(inherited, w);
             for (auto it = pending.begin(); it != pending.end();) {
                 if (w && w->wlSurface() && it->surface == w->wlSurface()->resource()) {
                     place(it->token, w);
@@ -298,8 +311,8 @@ namespace hyprspace::launch {
         Env launchEnv(Config::Supplementary::CExecutor* self, PHLWORKSPACE ws) {
             using Fn = Env (*)(Config::Supplementary::CExecutor*, PHLWORKSPACE);
             auto env = reinterpret_cast<Fn>(envHook->m_original)(self, ws);
-            if (spaces::enabled())
-                env.emplace_back("HYPRSPACE_SPACE_ID", ws ? spaces::owner(ws) : spaces::activeId());
+            // Space origin travels only with an expiring one-shot launch token,
+            // never as a bare variable that every descendant would inherit.
             auto       target  = commandTarget;
             const bool desktop = spaces::enabled() && !spaces::nativeDefault() && !session().live();
             if (!target && desktop) {
@@ -321,6 +334,11 @@ namespace hyprspace::launch {
                 env.emplace_back("HL_INITIAL_WORKSPACE_TOKEN", "");
                 env.emplace_back("HYPRSPACE_LAUNCH_TOKEN", token);
                 env.emplace_back("XDG_ACTIVATION_TOKEN", token);
+                // Service-launcher shims forward the token only until then
+                // (CLOCK_MONOTONIC milliseconds, as std::chrono::steady_clock).
+                if (const auto launch = launches.find(token); launch != launches.end())
+                    env.emplace_back("HYPRSPACE_LAUNCH_EXPIRES",
+                                     std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(launch->second.expires.time_since_epoch()).count()));
                 Dl_info library{};
                 if (dladdr(reinterpret_cast<void*>(launchEnv), &library) && library.dli_fname) {
                     auto directory = std::filesystem::absolute(library.dli_fname).parent_path() / "launch-bin";

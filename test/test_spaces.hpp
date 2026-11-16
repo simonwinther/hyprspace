@@ -3,6 +3,8 @@
 #include "../src/SpaceModel.hpp"
 #include "../src/SpaceStore.hpp"
 
+#include <unistd.h>
+
 static void testSpaces() {
     using namespace hyprspace::spaces;
     section("spaces: stable identities, validated names and independent local numbers");
@@ -163,6 +165,23 @@ static void testSpaces() {
     const auto replacement = transfers.create("replacement").value_or("");
     CHECK(transfers.erase(destination, replacement));
     CHECK(transfers.defaultSpace == replacement && transfers.active == replacement && transfers.validate());
+
+    section("spaces: output hotplug never changes the active space");
+    {
+        const std::string thesis = "thesis", home = "home";
+        // Moving an output's visible workspace makes the compositor refill
+        // that output with another, possibly hidden, space's workspace.
+        CHECK(nativeActivation(home, thesis, false, true) == ENativeActivation::REFILL);
+        // Reconnect restores the output's remembered workspace internally.
+        CHECK(nativeActivation(home, thesis, true, false) == ENativeActivation::REFILL);
+        CHECK(nativeActivation(home, thesis, true, true) == ENativeActivation::REFILL);
+        CHECK(nativeActivation(thesis, thesis, false, true) == ENativeActivation::ACTIVATE);
+        CHECK(nativeActivation(thesis, thesis, true, false) == ENativeActivation::ACTIVATE);
+        CHECK(nativeActivation("", thesis, false, true) == ENativeActivation::ACTIVATE);
+        // Outside hotplug, a request for another space's workspace follows it.
+        CHECK(nativeActivation(home, thesis, false, false) == ENativeActivation::SWITCH_SPACE);
+        CHECK(nativeActivation(thesis, thesis, false, false) == ENativeActivation::ACTIVATE);
+    }
 
     section("spaces: colliding maximum-length aliases retain valid UTF-8 names");
     for (const std::string glyph : {"a", "æ", "あ", "😀"}) {
@@ -331,4 +350,248 @@ static void testSpaces() {
     CHECK(!load(file).model && !load(file).error.empty());
     CHECK(!save("relative/spaces.json", model));
     fs::remove_all(directory);
+
+    section("spaces: native renames keep unique, valid aliases and backing names");
+    {
+        CSpaceModel names;
+        const auto  owner   = names.defaultSpace;
+        const auto  one     = names.addWorkspace(owner, 1, "1", false, 1, "1").value();
+        const auto  two     = names.addWorkspace(owner, 2, "2", false, 2, "2").value();
+        const auto  dormant = names.addWorkspace(owner, 0, "Mail", false, 0, "Mail").value();
+        const auto  scratch = names.addWorkspace(owner, 0, "scratch", true, -98, "special:scratch").value();
+        auto&       first   = *names.workspace(one);
+        names.adoptNativeAlias(first, "Notes");
+        CHECK(first.name == "Notes");
+        // `renameworkspace 1` without a name restores the number, never "".
+        names.adoptNativeAlias(first, "");
+        CHECK(first.name == "1");
+        names.adoptNativeAlias(first, " \t");
+        CHECK(first.name == "1");
+        names.adoptNativeAlias(first, "  Notes  ");
+        CHECK(first.name == "Notes");
+        // A dormant record's alias stays; the rename becomes a suffixed alias.
+        names.adoptNativeAlias(first, "Mail");
+        CHECK(first.name == "Mail (2)" && names.workspace(dormant)->name == "Mail");
+        // Its backing name moves to the live workspace.
+        const auto nobody = [](const SSpaceWorkspace&) { return false; };
+        names.claimNativeName(first, "Mail", nobody);
+        CHECK(first.nativeName == "Mail" && names.workspace(dormant)->nativeName.empty() && names.validate());
+        // A record still shown under the name by a live workspace keeps it.
+        names.adoptNativeAlias(*names.workspace(two), "Mail");
+        names.claimNativeName(*names.workspace(two), "Mail", [&](const SSpaceWorkspace& other) { return other.id == one; });
+        CHECK(names.workspace(two)->name == "Mail (3)" && names.workspace(two)->nativeName.empty() && first.nativeName == "Mail");
+        names.claimNativeName(first, "", nobody);
+        CHECK(first.nativeName.empty());
+        // Special names keep their prefix natively and an empty one changes nothing.
+        names.adoptNativeAlias(*names.workspace(scratch), "special:");
+        CHECK(names.workspace(scratch)->name == "scratch");
+        names.adoptNativeAlias(*names.workspace(scratch), "special:pad");
+        CHECK(names.workspace(scratch)->name == "pad");
+        // A live workspace's ID displaces a stale claim from a destroyed one.
+        names.workspace(dormant)->nativeId = 7;
+        names.claimNativeId(first, 7);
+        CHECK(first.nativeId == 7 && names.workspace(dormant)->nativeId == 0);
+        names.claimNativeId(first, 0);
+        CHECK(names.workspace(dormant)->nativeId == 0 && first.nativeId == 0);
+        bool saved = true;
+        try {
+            CHECK(deserialize(serialize(names)));
+        } catch (...) {
+            saved = false;
+        }
+        CHECK(saved && names.validate());
+        // The previous direct copies produced exactly the states that failed
+        // every later save.
+        auto broken                 = names;
+        broken.workspace(one)->name = "";
+        CHECK(!broken.validate());
+        broken                            = names;
+        broken.workspace(two)->nativeName = "Mail";
+        broken.workspace(one)->nativeName = "Mail";
+        CHECK(!broken.validate());
+    }
+
+    section("spaces: workspace rule selectors name records by number, name or range");
+    {
+        SSpaceWorkspace numbered{.id = newId(), .space = newId(), .number = 7, .name = "7"};
+        SSpaceWorkspace named{.id = newId(), .space = newId(), .number = 0, .name = "Mail"};
+        SSpaceWorkspace pad{.id = newId(), .space = newId(), .number = 0, .name = "scratchpad", .special = true};
+        CHECK(ruleSelects("7", numbered) && ruleSelects(" 7 ", numbered) && !ruleSelects("8", numbered) && !ruleSelects("07x", numbered));
+        CHECK(ruleSelects("r[5-9]", numbered) && ruleSelects("r[7]", numbered) && !ruleSelects("r[8-9]", numbered) && !ruleSelects("r[a-9]", numbered));
+        CHECK(ruleSelects("name:Mail", named) && !ruleSelects("name:mail", named) && !ruleSelects("0", named));
+        CHECK(ruleSelects("special:scratchpad", pad) && !ruleSelects("scratchpad", pad) && !ruleSelects("special", pad));
+        CHECK(!ruleSelects("m[DP-1]", numbered) && !ruleSelects("", numbered) && !ruleSelects("99999999999999999999", numbered));
+        CHECK(generatedNumericName("7") && generatedNumericName("3 (2)") && generatedNumericName("12 (10)"));
+        CHECK(!generatedNumericName("Mail") && !generatedNumericName("3 (x)") && !generatedNumericName("") && !generatedNumericName("3 (2") &&
+              !generatedNumericName(" (2)") && !generatedNumericName("3 ()") && !generatedNumericName("7a"));
+    }
+
+    section("spaces: load repair drops duplicate output selections and abandoned numeric records only");
+    {
+        CSpaceModel damaged;
+        damaged.spaces.clear();
+        const auto home = newId(), thesis = newId();
+        damaged.spaces.push_back({.id = home, .name = "Home", .selections = {}, .icon = "grid", .color = "#89b4fa"});
+        damaged.spaces.push_back({.id = thesis, .name = "Thesis", .selections = {}, .icon = "graduation-cap", .color = "#a6e3a1"});
+        damaged.defaultSpace     = home;
+        damaged.active           = thesis;
+        const std::string laptop = "eDP-1", left = "serial:HP Inc.:HP Z27q G3:CN42262KM1", right = "serial:HP Inc.:HP Z27q G3:CN43501JS9",
+                          dock = "serial:Microstep:MSI MP273A:PB4HA75503387";
+        std::map<std::string, std::string> ids;
+        const auto add = [&](const std::string& space, int64_t number, const std::string& name, int64_t nativeId, const std::string& monitor, bool special = false) {
+            const auto id      = newId();
+            const auto backing = nativeId > 0 ? std::to_string(nativeId) : managedWorkspaceName(id);
+            damaged.workspaces.push_back({id, space, number, name, special, nativeId, special ? "special:" + backing : backing, monitor});
+            ids[(space == home ? "home:" : "thesis:") + name] = id;
+            return id;
+        };
+        for (int64_t number : {1, 2, 5, 6, 8, 10, 11})
+            add(home, number, std::to_string(number), number, laptop);
+        add(home, 3, "3", 0, dock);
+        add(home, 4, "4", -1350, laptop);
+        add(home, 7, "3 (2)", 3, right);
+        add(home, 9, "4 (2)", 4, right);
+        add(home, 12, "Mail", 0, laptop);
+        add(home, 0, "scratchpad", 0, laptop, true);
+        for (int64_t number = 1; number <= 6; ++number)
+            add(thesis, number, std::to_string(number), -1336 - number, laptop);
+        for (int64_t number = 7; number <= 12; ++number)
+            add(thesis, number, std::to_string(number), 0, number % 2 ? laptop : left);
+        add(thesis, 0, "scratchpad", -98, laptop, true);
+        auto& thesisSelections = damaged.space(thesis)->selections;
+        thesisSelections       = {{laptop, ids["thesis:3"]}, {left, ids["thesis:3"]}, {right, ids["thesis:1"]}, {dock, ids["thesis:5"]}};
+        damaged.workspace(ids["thesis:scratchpad"])->preferredMonitor = "DP-9";
+        thesisSelections["special:" + laptop]                         = ids["thesis:scratchpad"];
+        thesisSelections["special:" + dock]                           = ids["thesis:scratchpad"];
+        damaged.space(home)->selections                     = {{laptop, ids["home:10"]}, {left, ids["home:11"]}, {right, ids["home:4"]}, {dock, ids["home:10"]}};
+        damaged.workspace(ids["home:10"])->preferredMonitor = dock;
+        CHECK(damaged.validate());
+        const auto before = damaged;
+        auto       copy   = damaged;
+        const auto result = copy.repair([](const SSpaceWorkspace&) { return false; });
+        CHECK(copy.validate());
+        // Thesis 3 prefers the laptop, which keeps it. Home 10 prefers the dock.
+        CHECK(copy.space(thesis)->selections.at(laptop) == ids["thesis:3"] && !copy.space(thesis)->selections.contains(left));
+        CHECK(copy.space(home)->selections.at(dock) == ids["home:10"] && !copy.space(home)->selections.contains(laptop));
+        // No preference among them: the first output keeps the special workspace.
+        CHECK(copy.space(thesis)->selections.at("special:" + laptop) == ids["thesis:scratchpad"] && !copy.space(thesis)->selections.contains("special:" + dock));
+        CHECK(result.selections.size() == 3);
+        std::set<std::string> removed;
+        for (const auto& item : result.workspaces)
+            removed.insert(item.id);
+        std::set<std::string> expected{ids["home:3 (2)"], ids["home:4 (2)"]};
+        for (int number = 7; number <= 12; ++number)
+            expected.insert(ids["thesis:" + std::to_string(number)]);
+        CHECK(removed == expected);
+        // Live-numbered, selected, low, user-named and special records stay.
+        for (const auto* kept : {"home:1", "home:2", "home:3", "home:8", "home:Mail", "home:scratchpad", "thesis:2", "thesis:4", "thesis:6", "thesis:scratchpad"})
+            CHECK(copy.workspace(ids[kept]) != nullptr);
+        for (size_t i = 0; i < before.spaces.size(); ++i)
+            CHECK(copy.spaces[i].id == before.spaces[i].id && copy.spaces[i].name == before.spaces[i].name && copy.spaces[i].icon == before.spaces[i].icon &&
+                  copy.spaces[i].color == before.spaces[i].color);
+        CHECK(copy.active == before.active && copy.defaultSpace == before.defaultSpace);
+        CHECK(copy.repair([](const SSpaceWorkspace&) { return false; }).empty());
+
+        // Records a live workspace, window or rule still uses are never removed,
+        // and a used record anchors every lower plain number.
+        copy                  = damaged;
+        const auto inUse      = std::set<std::string>{ids["home:3 (2)"], ids["thesis:9"]};
+        const auto usedResult = copy.repair([&](const SSpaceWorkspace& item) { return inUse.contains(item.id); });
+        removed.clear();
+        for (const auto& item : usedResult.workspaces)
+            removed.insert(item.id);
+        CHECK((removed == std::set<std::string>{ids["home:4 (2)"], ids["thesis:10"], ids["thesis:11"], ids["thesis:12"]}));
+        CHECK(copy.validate());
+
+        // A selected record is in use too.
+        copy                                   = damaged;
+        copy.space(thesis)->selections["DP-9"] = ids["thesis:12"];
+        const auto selectedResult              = copy.repair([](const SSpaceWorkspace&) { return false; });
+        CHECK(copy.workspace(ids["thesis:12"]) && copy.workspace(ids["thesis:7"]) && std::ranges::none_of(selectedResult.workspaces, [&](const auto& item) {
+                  return item.space == thesis && !item.special && item.number <= 12 && item.number >= 7;
+              }));
+        CHECK(copy.validate());
+    }
+
+    section("spaces: unreadable state is moved aside before any write, never replaced");
+    {
+        std::string folder = (fs::temp_directory_path() / "hyprspace-quarantine-XXXXXX").string();
+        CHECK(mkdtemp(folder.data()));
+        const auto state  = fs::path(folder) / "spaces.json";
+        const auto backup = fs::path(state.string() + ".bak");
+        const auto beside = [&](const std::string& prefix) {
+            std::vector<fs::path> found;
+            for (const auto& entry : fs::directory_iterator(folder))
+                if (entry.path().filename().string().starts_with(prefix))
+                    found.push_back(entry.path());
+            return found;
+        };
+        const auto read = [](const fs::path& path) {
+            std::ifstream input(path);
+            return std::string(std::istreambuf_iterator<char>(input), {});
+        };
+        // Nothing on disk yet: nothing to move.
+        CHECK(quarantine(state) && quarantine(state)->empty());
+        {
+            std::ofstream(state) << "{ corrupt";
+        }
+        {
+            std::ofstream(backup) << "corrupt backup";
+        }
+        CHECK(!load(state).model);
+        const auto moved = quarantine(state);
+        CHECK(moved && moved->size() == 2 && !fs::exists(state) && !fs::exists(backup));
+        CHECK(beside("spaces.json.unreadable-").size() == 1 && beside("spaces.json.bak.unreadable-").size() == 1);
+        CHECK(read(beside("spaces.json.unreadable-").front()) == "{ corrupt" && read(beside("spaces.json.bak.unreadable-").front()) == "corrupt backup");
+        // A fresh model then saves without touching the preserved bytes.
+        CSpaceModel fresh;
+        CHECK(save(state, fresh) && load(state).model && fs::exists(backup));
+        CHECK(beside("spaces.json.unreadable-").size() == 1 && beside("spaces.json.bak.unreadable-").size() == 1);
+        // Corruption during a session: the primary is moved aside, the good
+        // backup stays, and the next model is written.
+        CSpaceModel next;
+        CHECK(next.create("Next"));
+        {
+            std::ofstream(state) << "half written";
+        }
+        const auto goodBackup = read(backup);
+        CHECK(save(state, next) && load(state).model->spaceNamed("Next"));
+        CHECK(read(backup) == goodBackup && beside("spaces.json.unreadable-").size() == 2);
+        // An unreadable backup is preserved too instead of being overwritten.
+        fs::remove(state);
+        {
+            std::ofstream(backup) << "broken backup";
+        }
+        CHECK(save(state, next) && load(state).model && deserialize(nlohmann::json::parse(read(backup))));
+        CHECK(beside("spaces.json.bak.unreadable-").size() == 2);
+        // Two preserved copies in one second never share a name.
+        {
+            std::ofstream(fs::path(folder) / "twice") << "first";
+        }
+        const auto firstCopy = preserveUnreadable(fs::path(folder) / "twice");
+        {
+            std::ofstream(fs::path(folder) / "twice") << "second";
+        }
+        const auto secondCopy = preserveUnreadable(fs::path(folder) / "twice");
+        CHECK(firstCopy && secondCopy && *firstCopy != *secondCopy && read(*firstCopy) == "first" && read(*secondCopy) == "second");
+        // A repair snapshot is a decodable copy beside the state.
+        const auto snapshot = saveSnapshot(state, "before-repair", next);
+        CHECK(snapshot && snapshot->filename().string().starts_with("spaces.json.before-repair-") && deserialize(nlohmann::json::parse(read(*snapshot))));
+        // When the state cannot be moved aside it stays where it is: the
+        // caller then keeps the session read-only.
+        if (geteuid() != 0) {
+            {
+                std::ofstream(state) << "{ corrupt";
+            }
+            {
+                std::ofstream(backup) << "corrupt backup";
+            }
+            fs::permissions(folder, fs::perms::owner_read | fs::perms::owner_exec);
+            std::string reason;
+            CHECK(!quarantine(state, &reason) && !reason.empty());
+            fs::permissions(folder, fs::perms::owner_all);
+            CHECK(read(state) == "{ corrupt" && read(backup) == "corrupt backup");
+        }
+        fs::remove_all(folder);
+    }
 }

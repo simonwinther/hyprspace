@@ -97,6 +97,20 @@ namespace hyprspace::spaces {
         return "hyprspace:" + std::string(workspaceId);
     }
 
+    enum class ENativeActivation {
+        ACTIVATE,     // The workspace belongs to the active space.
+        SWITCH_SPACE, // The user asked for another space's workspace.
+        REFILL,       // The compositor placed it: refill from the active space.
+    };
+
+    // Output hotplug moves visible workspaces and refills the outputs they
+    // leave with arbitrary workspaces. Only a user request changes spaces.
+    inline ENativeActivation nativeActivation(std::string_view owner, std::string_view active, bool internal, bool restoringTopology) {
+        if (owner.empty() || owner == active)
+            return ENativeActivation::ACTIVATE;
+        return internal || restoringTopology ? ENativeActivation::REFILL : ENativeActivation::SWITCH_SPACE;
+    }
+
     struct SSpace {
         std::string                        id, name;
         std::map<std::string, std::string> selections;
@@ -112,6 +126,51 @@ namespace hyprspace::spaces {
         int64_t     nativeId = 0; // Zero means not yet materialized in this compositor.
         std::string nativeName, preferredMonitor;
         bool        operator==(const SSpaceWorkspace&) const = default;
+    };
+
+    // Numeric names that only ever came from the plugin itself: a number, or a
+    // collision alias such as "3 (2)" given to an adopted native workspace.
+    inline bool generatedNumericName(std::string_view name) {
+        const auto digits = [](std::string_view text) { return !text.empty() && std::ranges::all_of(text, [](char c) { return c >= '0' && c <= '9'; }); };
+        const auto split  = name.find(" (");
+        if (split == std::string_view::npos)
+            return digits(name);
+        return name.ends_with(')') && digits(name.substr(0, split)) && digits(name.substr(split + 2, name.size() - split - 3));
+    }
+
+    // Whether a workspace rule's selector names `item` by its local number,
+    // name or a numeric range. Live properties such as m[] are ignored.
+    inline bool ruleSelects(std::string_view selector, const SSpaceWorkspace& item) {
+        const auto text    = trimName(selector);
+        const auto numeric = [](std::string_view value) -> std::optional<int64_t> {
+            if (value.empty() || value.size() > 18 || !std::ranges::all_of(value, [](char c) { return c >= '0' && c <= '9'; }))
+                return std::nullopt;
+            return std::stoll(std::string(value));
+        };
+        if (item.special)
+            return text == "special" ? item.name == "special" : text == "special:" + item.name;
+        if (const auto value = numeric(text))
+            return item.number > 0 && *value == item.number;
+        if (text.starts_with("name:"))
+            return text.substr(5) == item.name;
+        if (text.starts_with("r[") && text.ends_with(']')) {
+            const auto range = std::string_view(text).substr(2, text.size() - 3);
+            const auto split = range.find('-');
+            const auto first = numeric(range.substr(0, split)), last = split == std::string_view::npos ? first : numeric(range.substr(split + 1));
+            return first && last && item.number >= *first && item.number <= *last;
+        }
+        return false;
+    }
+
+    struct SSpaceRepair {
+        struct SSelection {
+            std::string space, monitor, workspace, keptBy;
+        };
+        std::vector<SSelection>      selections; // dropped duplicate selections
+        std::vector<SSpaceWorkspace> workspaces; // removed leftover records
+        bool                         empty() const {
+            return selections.empty() && workspaces.empty();
+        }
     };
 
     class CSpaceModel {
@@ -272,6 +331,63 @@ namespace hyprspace::spaces {
             return id;
         }
 
+        // A logical name is unique within its space. A colliding alias gains a
+        // numeric suffix; an invalid one leaves the current name unchanged.
+        void assignAlias(SSpaceWorkspace& item, std::string name) const {
+            if (item.special && name.starts_with("special:"))
+                name.erase(0, 8);
+            if (!validName(name))
+                return;
+            const auto base = name;
+            for (size_t suffix = 2;; ++suffix) {
+                const auto other = named(item.space, name, item.special);
+                if (!other || other->id == item.id)
+                    break;
+                name = suffixedWorkspaceName(base, suffix);
+            }
+            item.name = std::move(name);
+        }
+
+        // Native renames need not be valid or unique. Clearing a numbered
+        // workspace's name (`renameworkspace 1`) restores its number.
+        void adoptNativeAlias(SSpaceWorkspace& item, std::string name) const {
+            if (item.special && name.starts_with("special:"))
+                name.erase(0, 8);
+            name = trimName(name);
+            if (name.empty() && item.number > 0)
+                name = std::to_string(item.number);
+            assignAlias(item, std::move(name));
+        }
+
+        // A backing name identifies one record. A record still shown under
+        // that name by a live workspace keeps it, and the newcomer goes without;
+        // otherwise dormant or stale holders yield it.
+        template <typename Holds> void claimNativeName(SSpaceWorkspace& item, const std::string& name, Holds&& holds) {
+            if (name.empty()) {
+                item.nativeName.clear();
+                return;
+            }
+            const auto conflicting = [&](const SSpaceWorkspace& other) { return &other != &item && other.nativeName == name; };
+            if (std::ranges::any_of(workspaces, [&](const auto& other) { return conflicting(other) && holds(other); })) {
+                item.nativeName.clear();
+                return;
+            }
+            for (auto& other : workspaces)
+                if (conflicting(other))
+                    other.nativeName.clear();
+            item.nativeName = name;
+        }
+
+        // A live workspace's ID belongs to the record it maps to. Any other
+        // claim is left from a destroyed or renumbered workspace.
+        void claimNativeId(SSpaceWorkspace& item, int64_t id) {
+            if (id)
+                for (auto& other : workspaces)
+                    if (&other != &item && other.nativeId == id)
+                        other.nativeId = 0;
+            item.nativeId = id;
+        }
+
         bool forgetWorkspace(std::string_view id) {
             if (!workspace(id))
                 return false;
@@ -369,6 +485,58 @@ namespace hyprspace::spaces {
                 if (key.empty() || key.size() > 1024 || !validUtf8(key) || std::ranges::any_of(key, [](unsigned char c) { return c < 0x20 || c == 0x7f; }))
                     return fail(error, "invalid pin intent identity");
             return true;
+        }
+
+        // Repairs saved state left by earlier releases before it is used.
+        // `inUse` reports records that a live workspace, a window or a
+        // workspace rule still refers to. Spaces with their icons and colors,
+        // special workspaces and user-named workspaces are never removed.
+        template <typename InUse> SSpaceRepair repair(InUse&& inUse) {
+            SSpaceRepair result;
+            // One workspace cannot fill two outputs at once. Its preferred
+            // output keeps the selection, or else the first output to name it.
+            for (auto& owner : spaces) {
+                std::map<std::string, std::vector<std::string>> outputs;
+                for (const auto& [monitor, selected] : owner.selections)
+                    outputs[selected].push_back(monitor);
+                for (const auto& [selected, monitors] : outputs) {
+                    if (monitors.size() < 2)
+                        continue;
+                    const auto* ws        = workspace(selected);
+                    const auto  preferred = ws ? (ws->special ? "special:" : "") + ws->preferredMonitor : std::string{};
+                    const auto  keeper    = std::ranges::contains(monitors, preferred) ? preferred : monitors.front();
+                    for (const auto& monitor : monitors)
+                        if (monitor != keeper) {
+                            owner.selections.erase(monitor);
+                            result.selections.push_back({owner.id, monitor, selected, keeper});
+                        }
+                }
+            }
+            std::set<std::string> selected;
+            for (const auto& owner : spaces)
+                for (const auto& [_, id] : owner.selections)
+                    selected.insert(id);
+            const auto unused = [&](const SSpaceWorkspace& ws) {
+                return !ws.special && ws.number > 0 && generatedNumericName(ws.name) && !selected.contains(ws.id) && !inUse(ws);
+            };
+            // A numeric alias of another number, such as "3 (2)" on 7, was
+            // given to a stray native workspace on adoption. A plain number
+            // that never materialized last session (no native ID) is left over
+            // only above every workspace its space still uses.
+            const auto                     alias = [](const SSpaceWorkspace& ws) { return ws.name != std::to_string(ws.number); };
+            std::map<std::string, int64_t> highest;
+            for (const auto& ws : workspaces)
+                if (!ws.special && ws.number > 0 && !(unused(ws) && (alias(ws) || ws.nativeId == 0)))
+                    highest[ws.space] = std::max(highest[ws.space], ws.number);
+            std::vector<std::string> leftovers;
+            for (const auto& ws : workspaces)
+                if (unused(ws) && (alias(ws) || (ws.nativeId == 0 && ws.number > highest[ws.space])))
+                    leftovers.push_back(ws.id);
+            for (const auto& id : leftovers) {
+                result.workspaces.push_back(*workspace(id));
+                forgetWorkspace(id);
+            }
+            return result;
         }
 
       private:

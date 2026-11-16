@@ -1,6 +1,7 @@
 #include "SpaceHooks.hpp"
 
 #include "CompositorHooks.hpp"
+#include "SpaceModel.hpp"
 #include "Spaces.hpp"
 
 #include <hyprland/src/config/ConfigValue.hpp>
@@ -116,12 +117,17 @@ namespace hyprspace::spacehooks {
             return sawClause && (dynamic.empty() || original(self, dynamic));
         }
 
+        spaces::ENativeActivation activation(PHLWORKSPACE workspace, bool internal) {
+            spaces::observe(workspace);
+            return spaces::nativeActivation(spaces::owner(workspace), spaces::activeId(), internal, spaces::restoringTopology());
+        }
+
         bool activateOwner(PHLWORKSPACE workspace) {
             if (!workspace || !spaces::enabled() || spaces::internal())
                 return true;
-            spaces::observe(workspace);
-            const auto id = spaces::owner(workspace);
-            return id.empty() || id == spaces::activeId() || spaces::switchTo(id).success;
+            const auto decision = activation(workspace, false);
+            return decision == spaces::ENativeActivation::ACTIVATE ||
+                   (decision == spaces::ENativeActivation::SWITCH_SPACE && spaces::switchTo(spaces::owner(workspace)).success);
         }
 
         void activate(Monitor::CMonitor* self, const PHLWORKSPACE& destination, bool internal, bool noMouseMove, bool noFocus) {
@@ -133,15 +139,15 @@ namespace hyprspace::spacehooks {
                 original(self, destination, internal, noMouseMove, noFocus);
                 return;
             }
-            spaces::observe(destination);
-            const auto owner = spaces::owner(destination);
-            if (internal && !owner.empty() && owner != spaces::activeId()) {
-                // Monitor reconnect restores a remembered native workspace.
-                // It must not change the space on every other output.
-                const auto monitor     = self->m_self.lock();
-                const auto replacement = spaces::workspace(std::max<int64_t>(1, spaces::localNumber(destination)), monitor);
-                if (replacement)
-                    original(self, replacement, internal, noMouseMove, noFocus);
+            if (activation(destination, internal) == spaces::ENativeActivation::REFILL) {
+                // Monitor reconnect restores a remembered native workspace, and
+                // moving an output's visible workspace refills that output with
+                // whichever workspace happens to be there. Neither may change the
+                // space on every other output, or show a workspace twice.
+                const auto replacement = spaces::fallbackWorkspace(self->m_self.lock());
+                // A native refill must still vacate the workspace being moved.
+                if (replacement || !internal)
+                    original(self, replacement ? replacement : destination, internal, noMouseMove, noFocus);
                 return;
             }
             if (!activateOwner(destination))

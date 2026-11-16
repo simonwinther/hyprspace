@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <utility>
 #include <array>
@@ -98,6 +99,22 @@ namespace hyprspace {
     }
 
     enum EInputModifier : uint32_t { InputShift = 1, InputCtrl = 2, InputAlt = 4, InputSuper = 8 };
+
+    // Keys that belong to the system, not to whatever is on screen: Print and
+    // the XFree86 vendor block with every volume, brightness and media key.
+    constexpr bool systemKey(uint32_t sym) {
+        return sym == XKB_KEY_Print || sym == XKB_KEY_Sys_Req || (sym >= 0x10080000 && sym <= 0x1008FFFF);
+    }
+
+    // Native dispatchers that act on no window, workspace or output. Running
+    // one from the overview must not first activate its hovered or selected
+    // tile, which would switch the real workspace behind the overview.
+    constexpr bool targetlessDispatcher(std::string_view name) {
+        constexpr std::array<std::string_view, 13> names{"exec",   "execr", "global",    "pass", "sendshortcut",        "sendkeystate",       "dpms",
+                                                         "submap", "event", "forceidle", "exit", "forcerendererreload", "releaseinputcapture"};
+        return std::ranges::find(names, name) != names.end();
+    }
+
     struct SInputBinding {
         char             key;
         EInputAction     action;
@@ -191,7 +208,7 @@ namespace hyprspace {
             if ((sym >= XKB_KEY_Shift_L && sym <= XKB_KEY_Hyper_R) || (sym >= XKB_KEY_ISO_Lock && sym <= XKB_KEY_ISO_Level5_Lock) || sym == XKB_KEY_Mode_switch ||
                 sym == XKB_KEY_Num_Lock || sym == XKB_KEY_Scroll_Lock)
                 return {{}, m_prefix};
-            if (sym == XKB_KEY_Print || sym == XKB_KEY_Sys_Req || (sym >= 0x10080000 && sym <= 0x1008FFFF))
+            if (systemKey(sym))
                 return {{}, EPrefix::None};
             const bool shift = mods & InputShift;
             if (shift && sym == XKB_KEY_g)

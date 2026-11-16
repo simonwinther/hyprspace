@@ -45,6 +45,11 @@ namespace hyprspace::spaces {
     void                            topologyChanged();
     void                            changed(PHLWORKSPACE workspace);
     void                            setTransitionCallbacks(std::function<void()> before, std::function<void()> after);
+    // True from an output's add/remove until topologyChanged() restores the
+    // active space. Native hotplug placement must not change spaces meanwhile.
+    bool restoringTopology();
+    // An active-space workspace for `monitor` that no output currently shows.
+    PHLWORKSPACE fallbackWorkspace(PHLMONITOR monitor);
 
     SDispatchResult                     dispatch(const std::string& args);
     SDispatchResult                     move(const std::string& args);

@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import signal
+import sys
 import subprocess
 import tempfile
 import time
@@ -430,7 +431,7 @@ class Physical(Suite):
         entry = applications / f"{name}.desktop"
         assert not entry.exists()
         entry.write_text(
-            f'[Desktop Entry]\nType=Application\nName={name}\nExec=/usr/bin/python3 "{self.client}" hs-live-launch\nTerminal=false\nStartupNotify=true\n'
+            f'[Desktop Entry]\nType=Application\nName={name}\nExec={sys.executable} "{self.client}" hs-live-launch\nTerminal=false\nStartupNotify=true\n'
         )
         try:
             time.sleep(0.4)

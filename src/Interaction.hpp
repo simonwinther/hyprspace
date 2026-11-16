@@ -195,4 +195,15 @@ namespace hyprspace {
         };
         std::unordered_map<std::string, SEntry> m_contexts;
     };
+
+    // The launch that may decide where a newly mapped window belongs. An
+    // activation request for this very surface is its launcher's latest word.
+    // A token inherited through the environment names an ancestor's launch:
+    // children and later windows of a long-lived process inherit it, so it
+    // counts only while that launch still awaits its first window.
+    template <typename Awaiting> std::string launchOriginToken(const std::string& requested, const std::string& inherited, Awaiting&& awaiting) {
+        if (!requested.empty() && awaiting(requested))
+            return requested;
+        return !inherited.empty() && awaiting(inherited) ? inherited : std::string{};
+    }
 } // namespace hyprspace

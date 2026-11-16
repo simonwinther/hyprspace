@@ -3,6 +3,7 @@ import os
 from pathlib import Path
 import socket
 import subprocess
+import sys
 import tempfile
 import threading
 import time
@@ -11,6 +12,9 @@ from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 HELPER = ROOT / "build/hyprspace-launch"
+# The directory providing the test interpreter stands in for /usr/bin, which
+# has no python3 on NixOS.
+SYSTEM_BIN = str(Path(sys.executable).parent)
 
 
 class LaunchHelperTests(unittest.TestCase):
@@ -37,10 +41,10 @@ class LaunchHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             original = Path(directory) / "uwsm-app"
             original.write_text(
-                "#!/usr/bin/python3\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
+                f"#!{sys.executable}\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
             )
             original.chmod(0o755)
-            env = dict(os.environ, PATH=f"{directory}:/usr/bin")
+            env = dict(os.environ, PATH=f"{directory}:{SYSTEM_BIN}")
             command = [
                 str(HELPER),
                 "--launch-token",
@@ -79,7 +83,7 @@ class LaunchHelperTests(unittest.TestCase):
             ["--"],
         ]
         with tempfile.TemporaryDirectory() as directory:
-            env = dict(os.environ, PATH=f"{directory}:/usr/bin")
+            env = dict(os.environ, PATH=f"{directory}:{SYSTEM_BIN}")
             application = Path(directory) / "dump.py"
             application.write_text(program)
             launchers = {
@@ -90,7 +94,7 @@ class LaunchHelperTests(unittest.TestCase):
             for name, prefixes in launchers.items():
                 original = Path(directory) / name
                 original.write_text(
-                    "#!/usr/bin/python3\n"
+                    f"#!{sys.executable}\n"
                     "import argparse,os,sys\n"
                     "name = os.path.basename(sys.argv[0])\n"
                     "args = sys.argv[1:]\n"
@@ -138,6 +142,55 @@ class LaunchHelperTests(unittest.TestCase):
                                 timeout=5,
                             )
                             self.assertEqual(json.loads(result), [expected_args, token, token])
+
+    def test_service_shims_forward_only_a_fresh_launch_and_leave_path(self):
+        shim = HELPER.parent / "launch-bin"
+        with tempfile.TemporaryDirectory() as directory:
+            original = Path(directory) / "uwsm-app"
+            original.write_text(
+                f"#!{sys.executable}\nimport os,sys,json\n"
+                "print(json.dumps([sys.argv[1:]] + [os.environ.get(key) for key in "
+                "['HYPRSPACE_LAUNCH_TOKEN','XDG_ACTIVATION_TOKEN','HYPRSPACE_LAUNCH_EXPIRES','PATH']]))\n"
+            )
+            original.chmod(0o755)
+            now = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000_000
+            base = {key: value for key, value in os.environ.items()
+                    if key not in ("HYPRSPACE_LAUNCH_TOKEN", "XDG_ACTIVATION_TOKEN", "HYPRSPACE_LAUNCH_EXPIRES")}
+            base["PATH"] = f"{shim}:{directory}:{SYSTEM_BIN}"
+            cases = {
+                "fresh": ({"HYPRSPACE_LAUNCH_TOKEN": "t", "XDG_ACTIVATION_TOKEN": "t", "HYPRSPACE_LAUNCH_EXPIRES": str(now + 60000)}, True, "t"),
+                # The launched application consumed its activation token.
+                "consumed": ({"HYPRSPACE_LAUNCH_TOKEN": "t", "HYPRSPACE_LAUNCH_EXPIRES": str(now + 60000)}, False, None),
+                # A newer, native activation request replaced it.
+                "replaced": ({"HYPRSPACE_LAUNCH_TOKEN": "t", "XDG_ACTIVATION_TOKEN": "native", "HYPRSPACE_LAUNCH_EXPIRES": str(now + 60000)}, False, "native"),
+                "expired": ({"HYPRSPACE_LAUNCH_TOKEN": "t", "XDG_ACTIVATION_TOKEN": "t", "HYPRSPACE_LAUNCH_EXPIRES": str(now - 1)}, False, None),
+                "unbounded": ({"HYPRSPACE_LAUNCH_TOKEN": "t", "XDG_ACTIVATION_TOKEN": "t"}, False, None),
+            }
+            for name, (extra, forwarded, activation) in cases.items():
+                with self.subTest(case=name):
+                    args, token, xdg, expires, path = json.loads(subprocess.check_output(
+                        [str(shim / "uwsm-app"), "--", "app"], env={**base, **extra}, text=True, timeout=3))
+                    if forwarded:
+                        self.assertEqual(args, ["--", str(HELPER.resolve()), "--launch-token", "t", "--", "app"])
+                        self.assertEqual((token, xdg, expires), ("t", "t", extra["HYPRSPACE_LAUNCH_EXPIRES"]))
+                    else:
+                        self.assertEqual(args, ["--", "app"])
+                        self.assertEqual((token, xdg, expires), (None, activation, None))
+                    self.assertEqual(path.split(":"), [directory, SYSTEM_BIN])
+
+    def test_forwarded_launch_payload_does_not_inherit_shims(self):
+        shim = HELPER.parent / "launch-bin"
+        program = "import os,json; print(json.dumps([os.environ.get(k) for k in ['HYPRSPACE_LAUNCH_TOKEN','XDG_ACTIVATION_TOKEN','HYPRSPACE_LAUNCH_EXPIRES','PATH']]))"
+        env = dict(os.environ, PATH=f"{shim}:{SYSTEM_BIN}:{shim}", HYPRSPACE_LAUNCH_EXPIRES="123456")
+        token, xdg, expires, path = json.loads(subprocess.check_output(
+            [str(HELPER), "--launch-token", "token", "--", "python3", "-c", program], env=env, text=True, timeout=3))
+        self.assertEqual((token, xdg, expires), ("token", "token", "123456"))
+        self.assertEqual(path, SYSTEM_BIN)
+        env.pop("HYPRSPACE_LAUNCH_EXPIRES")
+        before = time.clock_gettime_ns(time.CLOCK_MONOTONIC) // 1_000_000
+        expires = json.loads(subprocess.check_output(
+            [str(HELPER), "--launch-token", "token", "--", "python3", "-c", program], env=env, text=True, timeout=3))[2]
+        self.assertTrue(before + 110_000 <= int(expires) <= before + 130_000)
 
     def test_private_instance_socket_and_one_packet(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -344,10 +397,10 @@ class LaunchHelperTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             original = Path(directory) / "app2unit"
             original.write_text(
-                "#!/usr/bin/python3\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
+                f"#!{sys.executable}\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
             )
             original.chmod(0o755)
-            env = dict(os.environ, PATH=f"{directory}:/usr/bin")
+            env = dict(os.environ, PATH=f"{directory}:{SYSTEM_BIN}")
             args = ["--", "org.example.App.desktop:NewWindow", "url with spaces"]
             result = subprocess.check_output(
                 [
@@ -371,10 +424,10 @@ class LaunchHelperTests(unittest.TestCase):
             (shim / "app2unit").symlink_to(HELPER)
             original = root / "app2unit"
             original.write_text(
-                "#!/usr/bin/python3\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
+                f"#!{sys.executable}\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
             )
             original.chmod(0o755)
-            env = dict(os.environ, PATH=f"{shim}:{shim}/../shim:{root}:/usr/bin")
+            env = dict(os.environ, PATH=f"{shim}:{shim}/../shim:{root}:{SYSTEM_BIN}")
             args = ["--", "org.example.App.desktop"]
             result = subprocess.check_output(
                 [
@@ -400,10 +453,10 @@ class LaunchHelperTests(unittest.TestCase):
             os.link(HELPER, shim / "app2unit")
             original = root / "app2unit"
             original.write_text(
-                "#!/usr/bin/python3\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
+                f"#!{sys.executable}\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
             )
             original.chmod(0o755)
-            env = dict(os.environ, PATH=f"{shim}:{root}:/usr/bin")
+            env = dict(os.environ, PATH=f"{shim}:{root}:{SYSTEM_BIN}")
             args = ["--", "org.example.App.desktop"]
             result = subprocess.check_output(
                 [str(HELPER), "--launch-token", "service-token", "--", "app2unit", *args],
@@ -422,10 +475,10 @@ class LaunchHelperTests(unittest.TestCase):
             (shim / "app2unit").symlink_to("../hyprspace-launch")
             original = root / "app2unit"
             original.write_text(
-                "#!/usr/bin/python3\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
+                f"#!{sys.executable}\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
             )
             original.chmod(0o755)
-            env = dict(os.environ, PATH=f"{shim}:{root}:/usr/bin")
+            env = dict(os.environ, PATH=f"{shim}:{root}:{SYSTEM_BIN}")
             args = ["--", "org.example.App.desktop"]
             result = subprocess.check_output(
                 [str(HELPER), "--launch-token", "service-token", "--", "app2unit", *args],
@@ -439,15 +492,18 @@ class LaunchHelperTests(unittest.TestCase):
             working = root / "deleted"
             working.mkdir()
             original = root / "app2unit"
-            original.symlink_to("/usr/bin/printf")
-            env = dict(os.environ, PATH=f"{root}:/usr/bin")
+            original.write_text(
+                f"#!{sys.executable}\nimport sys,json\nprint(json.dumps(sys.argv[1:]))\n"
+            )
+            original.chmod(0o755)
+            env = dict(os.environ, PATH=f"{root}:{SYSTEM_BIN}")
             args = ["--", "org.example.App.desktop"]
             program = "import os,sys; os.rmdir(os.getcwd()); os.execv(sys.argv[1],sys.argv[1:])"
             result = subprocess.check_output(
-                ["/usr/bin/python3", "-c", program, str(HELPER), "--launch-token", "service-token", "--", "app2unit", *args],
+                [sys.executable, "-c", program, str(HELPER), "--launch-token", "service-token", "--", "app2unit", *args],
                 cwd=working, env=env, text=True, timeout=3,
             )
-            self.assertEqual(result, args[1])
+            self.assertEqual(json.loads(result), args)
 
 
 if __name__ == "__main__":

@@ -44,6 +44,35 @@ for title in sys.argv[1:]:
     window.show_all()
     windows.append(window)
 
+menus = []
+
+
+def context_menu(widget, event, marker):
+    # A native application menu: GTK maps it as an xdg-popup holding a grab.
+    if event.button != 3:
+        return False
+    menu = Gtk.Menu()
+    item = Gtk.MenuItem(label="Window action")
+    item.connect("activate", lambda _: Path(str(marker) + ".action").write_text("activated"))
+    menu.append(item)
+    menu.connect("hide", lambda _: Path(str(marker) + ".closed").write_text("closed"))
+    menu.attach_to_widget(widget, None)
+    menu.show_all()
+    menu.popup_at_pointer(event)
+    menus.append(menu)
+    Path(str(marker) + ".popup").write_text("opened")
+    return True
+
+
+if os.environ.get("HS_MENU_FILE") and windows:
+    content = windows[0].get_child()
+    windows[0].remove(content)
+    box = Gtk.EventBox()
+    box.add(content)
+    box.connect("button-press-event", context_menu, Path(os.environ["HS_MENU_FILE"]))
+    windows[0].add(box)
+    box.show_all()
+
 if os.environ.get("HS_TITLE_FILE"):
     def update_title():
         path = Path(os.environ["HS_TITLE_FILE"])

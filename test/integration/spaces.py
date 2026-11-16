@@ -502,6 +502,8 @@ def run(s, wait_for):
     # A detached output's workspaces remain logical members and restore on reload.
     s.ctl("keyword", "monitor", f"{s.names[2]},disable")
     wait_for(lambda: len(s.data("monitors")) == 2)
+    wait_for(lambda: all_outputs(s, hobby))
+    assert state(s)["active"] == hobby
     switch(s, wait_for, work)
     switch(s, wait_for, hobby)
     assert all_outputs(s, hobby)
@@ -527,6 +529,33 @@ def run(s, wait_for):
     (s.root / "spaces-hotplug-selections.json").write_text(json.dumps({"before": expected_selections, "after": monitor_selections(s, hobby)}, indent=2))
     s.check("spaces retain exact per-output workspace UUIDs across output removal/reconnection, switches and config reload")
     fresh_compositor(s, wait_for, persisted, expected_selections)
+
+    # Moving an output's visible workspace makes the compositor refill that
+    # output with whichever workspace is left on it, from any space. Neither
+    # output removal nor reconnection may follow such a refill into its space.
+    switch(s, wait_for, work)
+    s.ctl("dispatch", "focusmonitor", s.names[2])
+    hidden = spawn(s, wait_for, "hs-space-hotplug-work", 131)["workspace"]["id"]
+    switch(s, wait_for, hobby)
+    assert next(ws for ws in s.data("workspaces") if ws["id"] == hidden)["monitor"] == s.names[2]
+    departing = next(ws for ws in space(s, hobby)["workspaces"] if ws["id"] == expected_selections[s.names[2]])
+    s.ctl("keyword", "monitor", f"{s.names[2]},disable")
+    wait_for(lambda: len(s.data("monitors")) == 2)
+    wait_for(lambda: all_outputs(s, hobby))
+    assert state(s)["active"] == hobby and owner(s, hidden) == work
+    # Show the departed workspace on a remaining output, beside the original
+    # Default workspaces that the compositor reaches first when it refills.
+    s.ctl("dispatch", "focusmonitor", s.names[0])
+    s.ctl("dispatch", "workspace", str(departing["number"]))
+    wait_for(lambda: any(m["activeWorkspace"]["id"] == local(s, hobby, departing["number"])["native_id"]
+                         for m in s.data("monitors")))
+    s.ctl("reload")
+    wait_for(lambda: len(s.data("monitors")) == 3)
+    wait_for(lambda: all_outputs(s, hobby))
+    assert state(s)["active"] == hobby and owner(s, hidden) == work
+    assert len({m["activeWorkspace"]["id"] for m in s.data("monitors")}) == 3
+    assert s.windows()["hs-space-hotplug-work"]["workspace"]["id"] == hidden
+    s.check("output removal and reconnection keep the active space when the compositor refills an output from a hidden space")
 
     # Both launcher captures and plain desktop exec retain their origin after
     # a space switch, without revealing the late window or stealing input.

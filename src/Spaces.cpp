@@ -9,13 +9,17 @@
 
 #include <hyprland/src/Compositor.hpp>
 #include <hyprland/src/config/shared/actions/ConfigActions.hpp>
+#include <hyprland/src/config/shared/workspace/WorkspaceRule.hpp>
 #include <hyprland/src/config/shared/workspace/WorkspaceRuleManager.hpp>
+#include <hyprland/src/debug/log/Logger.hpp>
 #include <hyprland/src/desktop/Workspace.hpp>
 #include <hyprland/src/desktop/state/FocusState.hpp>
 #include <hyprland/src/desktop/state/GlobalWindowController.hpp>
 #include <hyprland/src/desktop/state/WindowState.hpp>
 #include <hyprland/src/desktop/view/Window.hpp>
 #include <hyprland/src/event/EventBus.hpp>
+#include <hyprland/src/layout/space/Space.hpp>
+#include <hyprland/src/layout/target/Target.hpp>
 #include <hyprland/src/managers/EventManager.hpp>
 #include <hyprland/src/managers/eventLoop/EventLoopManager.hpp>
 #include <hyprland/src/output/Monitor.hpp>
@@ -62,6 +66,7 @@ namespace hyprspace::spaces {
         std::vector<CHyprSignalListener>                           listeners;
         UP<SEventLoopDoLaterLock>                                  changeNotification;
         bool                                                       changeNotificationQueued = false;
+        std::string                                                stateError;
 
         SDispatchResult fail(std::string message) {
             lastError = std::move(message);
@@ -124,9 +129,29 @@ namespace hyprspace::spaces {
             notifyChanged();
         }
 
+        // Saved-state problems are logged and shown: they are otherwise only
+        // visible in a status query, long after changes were lost.
+        void notify(const std::string& message, bool problem = true) {
+            Log::logger->log(problem ? Log::ERR : Log::WARN, HS_LOG_PREFIX "{}", message);
+            if (PHANDLE)
+                HyprlandAPI::addNotification(PHANDLE, HS_LOG_PREFIX + message, problem ? CHyprColor{1.0, 0.35, 0.2, 1.0} : CHyprColor{0.54, 0.71, 0.98, 1.0}, 10000);
+        }
+
         void persist() {
-            if (store && model)
-                store->submit(*model);
+            if (store && model) {
+                // An invalid model would only fail inside the worker. Report
+                // the first failure of a run of them instead of losing every
+                // later change silently.
+                std::string invalid;
+                const bool  valid = model->validate(&invalid);
+                if (valid)
+                    store->submit(*model);
+                const auto failure = valid ? store->error() : "invalid state: " + invalid;
+                if (failure.empty())
+                    stateError.clear();
+                else if (std::exchange(stateError, failure).empty())
+                    notify("space changes are not being saved: " + failure);
+            }
             notifyChanged();
         }
 
@@ -144,19 +169,24 @@ namespace hyprspace::spaces {
                 model->runtimePins.erase(pinKey(window));
         }
 
-        void assignAlias(SSpaceWorkspace& item, std::string name) {
-            if (item.special && name.starts_with("special:"))
-                name.erase(0, 8);
-            if (!validName(name))
-                return;
-            const auto base = name;
-            for (size_t suffix = 2;; ++suffix) {
-                const auto other = model->named(item.space, name, item.special);
-                if (!other || other->id == item.id)
-                    break;
-                name = suffixedWorkspaceName(base, suffix);
-            }
-            item.name = std::move(name);
+        bool managedName(std::string_view nativeName) {
+            return nativeName.starts_with("hyprspace:") || nativeName.starts_with("special:hyprspace:");
+        }
+
+        // A live workspace still shows this record under `name`.
+        bool showsNativeName(const SSpaceWorkspace& item, const std::string& name) {
+            const auto found = natives.find(item.id);
+            const auto live  = found == natives.end() ? nullptr : found->second.lock();
+            return valid(live) && live->m_name == name;
+        }
+
+        // Native renames may be empty or collide with another record's alias
+        // or backing name; the model keeps unique, valid identities.
+        void adoptNativeName(SSpaceWorkspace& item, PHLWORKSPACE workspace, bool alias = true) {
+            if (alias)
+                model->adoptNativeAlias(item, workspace->m_name);
+            if (!managedName(item.nativeName))
+                model->claimNativeName(item, workspace->m_name, [&](const SSpaceWorkspace& other) { return showsNativeName(other, workspace->m_name); });
         }
 
         SSpaceWorkspace* record(PHLWORKSPACE workspace, bool adopt = true) {
@@ -165,12 +195,8 @@ namespace hyprspace::spaces {
             const auto cached = identities.find(workspace.get());
             if (cached != identities.end() && cached->second.first.lock() == workspace) {
                 const auto result = model->workspace(cached->second.second);
-                if (result && result->nativeName != workspace->m_name) {
-                    const bool managed = result->nativeName.starts_with("hyprspace:") || result->nativeName.starts_with("special:hyprspace:");
-                    assignAlias(*result, workspace->m_name);
-                    if (!managed)
-                        result->nativeName = workspace->m_name;
-                }
+                if (result && result->nativeName != workspace->m_name)
+                    adoptNativeName(*result, workspace);
                 return result;
             }
             SSpaceWorkspace* result = nullptr;
@@ -213,13 +239,9 @@ namespace hyprspace::spaces {
                     result = model->workspace(*id);
             }
             if (result) {
-                if (result->nativeName != workspace->m_name) {
-                    if (!startupRestore || workspace->m_id <= 0 || workspace->m_name != std::to_string(workspace->m_id))
-                        assignAlias(*result, workspace->m_name);
-                    if (!result->nativeName.starts_with("hyprspace:") && !result->nativeName.starts_with("special:hyprspace:"))
-                        result->nativeName = workspace->m_name;
-                }
-                result->nativeId            = workspace->m_id;
+                if (result->nativeName != workspace->m_name)
+                    adoptNativeName(*result, workspace, !startupRestore || workspace->m_id <= 0 || workspace->m_name != std::to_string(workspace->m_id));
+                model->claimNativeId(*result, workspace->m_id);
                 identities[workspace.get()] = {workspace, result->id};
                 natives[result->id]         = workspace;
             }
@@ -234,14 +256,18 @@ namespace hyprspace::spaces {
                     return workspace;
             }
             const auto item = model->workspace(id);
-            if (!item)
+            if (!item || item->nativeName.empty())
                 return nullptr;
+            // record() can adopt and reallocate records: keep copies.
+            const std::string identity = id, nativeName = item->nativeName;
+            const bool        special = item->special;
             for (const auto& reference : State::workspaceState()->workspaces()) {
                 const auto workspace = reference.lock();
-                if (valid(workspace) && workspace->m_name == item->nativeName && workspace->m_isSpecialWorkspace == item->special) {
-                    record(workspace);
-                    return workspace;
-                }
+                // Native names need not be unique. A workspace with this name
+                // may belong to another record, which must not be returned.
+                if (valid(workspace) && workspace->m_name == nativeName && workspace->m_isSpecialWorkspace == special)
+                    if (const auto owner = record(workspace); owner && owner->id == identity)
+                        return workspace;
             }
             return nullptr;
         }
@@ -387,6 +413,34 @@ namespace hyprspace::spaces {
             (void)Config::Actions::pinWindow(value ? Config::Actions::TOGGLE_ACTION_ENABLE : Config::Actions::TOGGLE_ACTION_DISABLE, window);
         }
 
+        // Native placement moves only the floating and fullscreen windows of a
+        // workspace. Without a new layout, a hidden workspace keeps its tiles at
+        // the old output's coordinates and its previews fall outside their cells.
+        void relayout(PHLWORKSPACE workspace, PHLMONITOR monitor) {
+            if (!valid(workspace) || !monitor || !monitor->m_enabled || workspace->m_monitor != monitor)
+                return;
+            workspace->m_space->recalculate(Layout::RECALCULATE_REASON_WORKSPACE_CHANGE);
+            if (!workspace->isVisible())
+                for (const auto& window : Desktop::windowState()->windows())
+                    if (window && window->m_isMapped && window->m_workspace == workspace && window->layoutTarget())
+                        window->layoutTarget()->warpPositionSize();
+        }
+
+        // Output removal moves the windows of that output's workspaces. Focus can
+        // leave a pinned window on another output's workspace while keeping this
+        // output; it would stay behind, off screen and unable to unpin or re-pin.
+        void rehomeWindows(PHLMONITOR departing) {
+            for (const auto& window : Desktop::windowState()->windows()) {
+                const auto target = window && window->m_workspace ? window->m_workspace->m_monitor.lock() : nullptr;
+                if (!window || !window->m_isMapped || window->m_monitor != departing || !target || target == departing)
+                    continue;
+                if (window->m_isFloating && window->layoutTarget())
+                    window->layoutTarget()->setPositionGlobal(window->layoutTarget()->position().translate(-departing->m_position + target->m_position));
+                window->m_monitor = target;
+                window->updateToplevel();
+            }
+        }
+
         void damage() {
             invalidate();
             for (const auto& monitor : monitors())
@@ -505,7 +559,9 @@ namespace hyprspace::spaces {
                               {"generation", generation},
                               {"switches", switches},
                               {"membership_rebuilds", membershipBuilds},
-                              {"error", store && !store->error().empty() ? store->error() : lastError}};
+                              {"error", !stateError.empty()                ? stateError
+                                        : store && !store->error().empty() ? store->error()
+                                                                           : lastError}};
         result["last_switch"] = {{"generation", lastSwitchGeneration}, {"start_ms", lastSwitchStart}, {"space", activeId()}, {"renders", lastSwitchFrames}};
         if (!model)
             return result;
@@ -999,6 +1055,9 @@ namespace hyprspace::spaces {
             persist();
             if (afterTransition)
                 afterTransition();
+            // An output change deferred during the switch still needs its restore.
+            if (std::exchange(topologyPending, false))
+                topologyChanged();
             return fail(error.what());
         }
         switching = false;
@@ -1038,9 +1097,10 @@ namespace hyprspace::spaces {
             return fail("invalid workspace number");
         if (const auto other = model->local(item->space, local); other && other->id != item->id)
             return fail("workspace number already exists in this space");
-        if (item->name == std::to_string(item->number))
-            item->name = std::to_string(local);
-        item->number = local;
+        const bool numericName = item->name == std::to_string(item->number);
+        item->number           = local;
+        if (numericName)
+            model->assignAlias(*item, std::to_string(local));
         damage();
         persist();
         return {.success = true};
@@ -1211,10 +1271,12 @@ namespace hyprspace::spaces {
             return;
         const auto item = record(workspace);
         if (item && nativeDefault()) {
-            item->nativeId   = workspace->m_id;
-            item->nativeName = workspace->m_name;
-            item->number     = workspace->m_id > 0 ? workspace->m_id : 0;
-            item->name       = workspace->m_isSpecialWorkspace && workspace->m_name.starts_with("special:") ? workspace->m_name.substr(8) : workspace->m_name;
+            // Mirror native identities while keeping them unique and valid.
+            model->claimNativeId(*item, workspace->m_id);
+            const auto number = workspace->m_id > 0 && !workspace->m_isSpecialWorkspace ? workspace->m_id : 0;
+            if (const auto holder = model->local(item->space, number); !holder || holder == item)
+                item->number = number;
+            adoptNativeName(*item, workspace);
         }
         if (item && !internal() && !topologyChanging)
             item->preferredMonitor = monitorKey(workspace->m_monitor.lock());
@@ -1235,6 +1297,8 @@ namespace hyprspace::spaces {
     }
 
     void topologyChanged() {
+        // Early returns keep the restore pending: re-enabling spaces reloads the
+        // config, a finishing switch runs it, and so does the next output.
         if (!enabled())
             return;
         if (switching) {
@@ -1328,16 +1392,124 @@ namespace hyprspace::spaces {
         persist();
     }
 
+    namespace {
+        // A live workspace or a workspace rule still refers to this record.
+        bool referenced(const SSpaceWorkspace& item) {
+            for (const auto& reference : State::workspaceState()->workspaces())
+                if (const auto ws = reference.lock(); valid(ws) && ws->m_isSpecialWorkspace == item.special &&
+                                                      ((!item.nativeName.empty() && ws->m_name == item.nativeName) || (item.nativeId > 0 && ws->m_id == item.nativeId)))
+                    return true;
+            return std::ranges::any_of(Config::workspaceRuleMgr()->getAllWorkspaceRules(),
+                                       [&](const auto& rule) { return rule && ruleSelects(rule->m_workspaceString, item); });
+        }
+
+        // Earlier releases left duplicate output selections and unused records.
+        // Keep the state as loaded beside the file before repairing it.
+        void repair(const std::filesystem::path& file) {
+            auto       repaired = *model;
+            const auto changes  = repaired.repair(referenced);
+            if (changes.empty())
+                return;
+            std::string error;
+            const auto  snapshot = saveSnapshot(file, "before-repair", *model, &error);
+            if (!snapshot) {
+                notify("saved spaces need repair but could not be copied first (" + error + "); left unchanged");
+                return;
+            }
+            const auto spaceName = [&](const std::string& id) {
+                const auto* owner = model->space(id);
+                return owner ? owner->name : id;
+            };
+            const auto workspaceName = [&](const std::string& id) {
+                const auto* item = model->workspace(id);
+                return item ? workspaceLabel(item->number, item->name) : id;
+            };
+            for (const auto& selection : changes.selections)
+                Log::logger->log(Log::INFO, HS_LOG_PREFIX "space {}: {} no longer selects workspace {}, which {} keeps", spaceName(selection.space), selection.monitor,
+                                 workspaceName(selection.workspace), selection.keptBy);
+            for (const auto& item : changes.workspaces)
+                Log::logger->log(Log::INFO, HS_LOG_PREFIX "space {}: removed unused workspace {} ({})", spaceName(item.space), workspaceLabel(item.number, item.name),
+                                 item.id);
+            *model = std::move(repaired);
+            notify(std::format("repaired saved spaces: dropped {} duplicate output selection(s) and {} unused workspace(s); the previous state is kept as {}",
+                               changes.selections.size(), changes.workspaces.size(), snapshot->string()),
+                   false);
+        }
+    } // namespace
+
+    bool restoringTopology() {
+        return enabled() && topologyChanging;
+    }
+
+    PHLWORKSPACE fallbackWorkspace(PHLMONITOR monitor) {
+        if (!enabled() || !monitor)
+            return nullptr;
+        const auto shown = [](const PHLWORKSPACE& ws) {
+            return std::ranges::any_of(State::monitorState()->monitors(), [&](const auto& output) { return output && output->m_activeWorkspace == ws; });
+        };
+        CNativeScope guard;
+        // Prefer the output's remembered workspace, as topologyChanged() will.
+        // A departing output must not pull hidden workspaces onto itself.
+        if (const auto selected = monitor->m_enabled ? model->selection(activeId(), monitorKey(monitor)) : nullptr; selected && !selected->special) {
+            const auto id = selected->id;
+            if (const auto existing = native(id); !existing || !shown(existing)) {
+                const auto ws = materialize(id, monitor);
+                if (valid(ws) && ws->m_monitor != monitor)
+                    State::workspacePlacementController()->moveWorkspaceToMonitor(ws, monitor, true);
+                if (valid(ws) && ws->m_monitor == monitor)
+                    return ws;
+            }
+        }
+        for (const auto& reference : State::workspaceState()->workspaces())
+            if (const auto ws = reference.lock(); valid(ws) && !ws->m_isSpecialWorkspace && ws->m_monitor == monitor && inActive(ws) && !shown(ws))
+                return ws;
+        // Like the native refill, take the lowest free number: reuse a dormant
+        // workspace before allocating a new one.
+        std::vector<std::pair<int64_t, std::string>> numbered;
+        for (const auto& item : model->workspaces)
+            if (item.space == activeId() && !item.special && item.number > 0)
+                numbered.emplace_back(item.number, item.id);
+        std::ranges::sort(numbered);
+        for (const auto& [_, id] : numbered)
+            if (!native(id))
+                if (const auto ws = materialize(id, monitor); valid(ws) && ws->m_monitor == monitor)
+                    return ws;
+        const auto local = model->lowestNumber(activeId());
+        const auto id    = local ? ensureRecord(activeId(), local, std::to_string(local), false, monitor) : std::nullopt;
+        return id ? materialize(*id, monitor) : nullptr;
+    }
+
     void initialize() {
         if (ready)
             return;
-        const auto file   = spaceStatePath(std::getenv("XDG_STATE_HOME"), std::getenv("HOME"));
-        auto       loaded = load(file);
-        startupRestore    = loaded.model.has_value();
-        model             = loaded.model ? std::make_unique<CSpaceModel>(std::move(*loaded.model)) : std::make_unique<CSpaceModel>();
-        lastError         = loaded.error;
-        store             = std::make_unique<CSpaceStore>(file);
-        ready             = true;
+        const auto file     = spaceStatePath(std::getenv("XDG_STATE_HOME"), std::getenv("HOME"));
+        auto       loaded   = load(file);
+        bool       writable = true;
+        if (!loaded.model) {
+            // A fresh model must never be saved over state that failed to
+            // load. Keep both files under new names, or save nothing.
+            std::string error;
+            if (const auto moved = quarantine(file, &error); !moved) {
+                writable = false;
+                notify("saved spaces could not be read (" + loaded.error + ") or moved aside (" + error + "); space changes will not be saved this session");
+            } else if (!moved->empty()) {
+                std::string names;
+                for (const auto& path : *moved)
+                    names += (names.empty() ? "" : ", ") + path.string();
+                notify("saved spaces could not be read (" + loaded.error + "); kept them as " + names + " and started with a new Default space");
+            }
+        } else if (loaded.recovered)
+            notify("saved spaces were restored from their backup" +
+                   (loaded.error.empty() ? std::string{} : " (" + loaded.error + "); the unreadable file is moved aside, not overwritten"));
+        startupRestore = loaded.model.has_value();
+        model          = loaded.model ? std::make_unique<CSpaceModel>(std::move(*loaded.model)) : std::make_unique<CSpaceModel>();
+        lastError      = loaded.error;
+        store          = writable ? std::make_unique<CSpaceStore>(file) : nullptr;
+        ready          = true;
+        // The repair reads which records materialized last session, so it
+        // runs before their runtime IDs are cleared.
+        if (startupRestore)
+            repair(file);
         // Runtime numeric IDs can be reused by a new compositor process. Match
         // live native names first, then regenerate IDs when materialized.
         for (auto& item : model->workspaces)
@@ -1353,7 +1525,10 @@ namespace hyprspace::spaces {
             observe(ws.lock());
             persist();
         }));
-        listeners.push_back(events.monitor.preRemoved.listen([](PHLMONITOR) { topologyChanging = true; }));
+        listeners.push_back(events.monitor.preRemoved.listen([](PHLMONITOR monitor) {
+            topologyChanging = true;
+            rehomeWindows(monitor);
+        }));
         listeners.push_back(events.monitor.preAdded.listen([](PHLMONITOR) { topologyChanging = true; }));
         listeners.push_back(events.workspace.removed.listen([](PHLWORKSPACEREF) { invalidate(); }));
         listeners.push_back(events.workspace.active.listen([](PHLWORKSPACE ws) {
@@ -1365,7 +1540,10 @@ namespace hyprspace::spaces {
                     persist();
             }
         }));
-        listeners.push_back(events.workspace.moveToMonitor.listen([](PHLWORKSPACE ws, PHLMONITOR) { changed(ws); }));
+        listeners.push_back(events.workspace.moveToMonitor.listen([](PHLWORKSPACE ws, PHLMONITOR monitor) {
+            relayout(ws, monitor);
+            changed(ws);
+        }));
         listeners.push_back(events.workspace.specialActive.listen([](PHLWORKSPACE ws, PHLMONITOR monitor) {
             if (!ready || internal() || topologyChanging || startupRestore)
                 return;

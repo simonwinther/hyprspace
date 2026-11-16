@@ -19,35 +19,143 @@ fn valid_token(token: &OsStr) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || *c == b'-')
 }
 
-fn launch_paths(helper: &Path) -> io::Result<OsString> {
-    let shim = helper
+// The plugin's launch contexts expire after two minutes.
+const LAUNCH_LIFETIME_MS: u64 = 120_000;
+const SERVICES: [&str; 3] = ["uwsm-app", "uwsm", "app2unit"];
+
+fn shim_directory(helper: &Path) -> io::Result<PathBuf> {
+    Ok(helper
         .parent()
         .ok_or_else(|| io::Error::other("Cannot locate launch shims"))?
-        .join("launch-bin");
-    let current = env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into());
-    let paths =
-        std::iter::once(shim.clone()).chain(env::split_paths(&current).filter(|p| p != &shim));
-    env::join_paths(paths).map_err(io::Error::other)
+        .join("launch-bin"))
 }
 
-fn launch_command(args: &[OsString], token: &OsStr, helper: &Path) -> io::Result<Command> {
-    let mut command = Command::new(&args[0]);
-    command.args(&args[1..]);
-    if valid_token(token) {
-        command
-            .env("HYPRSPACE_LAUNCH_TOKEN", token)
-            .env("XDG_ACTIVATION_TOKEN", token)
-            .env("HL_INITIAL_WORKSPACE_TOKEN", "")
-            .env("PATH", launch_paths(helper)?);
-    } else {
-        if env::var_os("HYPRSPACE_LAUNCH_TOKEN")
-            .filter(|s| !s.is_empty())
-            .is_some_and(|previous| env::var_os("XDG_ACTIVATION_TOKEN") == Some(previous))
-        {
-            command.env_remove("XDG_ACTIVATION_TOKEN");
-        }
-        command.env_remove("HYPRSPACE_LAUNCH_TOKEN");
+fn current_paths() -> OsString {
+    env::var_os("PATH").unwrap_or_else(|| "/bin:/usr/bin".into())
+}
+
+fn same_directory(left: &Path, right: &Path) -> bool {
+    left == right
+        || fs::canonicalize(left)
+            .ok()
+            .is_some_and(|left| fs::canonicalize(right).ok() == Some(left))
+}
+
+// PATH without this installation's shims, so that nothing a launch starts
+// inherits them and forwards its token again.
+fn paths_without(shim: &Path, paths: &OsStr) -> io::Result<OsString> {
+    env::join_paths(env::split_paths(paths).filter(|p| !same_directory(p, shim)))
+        .map_err(io::Error::other)
+}
+
+fn launch_paths(shim: &Path, paths: &OsStr) -> io::Result<OsString> {
+    let rest = env::split_paths(paths).filter(|p| !same_directory(p, shim));
+    env::join_paths(std::iter::once(shim.to_path_buf()).chain(rest)).map_err(io::Error::other)
+}
+
+fn monotonic_ms() -> u64 {
+    // timespec is plain C data; clock_gettime only writes the one it is given.
+    let mut now: libc::timespec = unsafe { std::mem::zeroed() };
+    // CLOCK_MONOTONIC is the plugin's std::chrono::steady_clock.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut now) } != 0 {
+        return u64::MAX;
     }
+    (now.tv_sec as u64)
+        .saturating_mul(1000)
+        .saturating_add(now.tv_nsec as u64 / 1_000_000)
+}
+
+fn deadline(value: Option<&OsStr>) -> Option<u64> {
+    value?.to_str()?.parse().ok()
+}
+
+// A launch token still names a pending launch only while it is paired with
+// XDG_ACTIVATION_TOKEN, which a launched application consumes and a newer
+// activation request replaces, and before the launch expires. Anything else
+// was inherited from an earlier launch.
+fn fresh(
+    token: Option<&OsStr>,
+    activation: Option<&OsStr>,
+    expires: Option<&OsStr>,
+    now: u64,
+) -> bool {
+    token.is_some_and(|token| valid_token(token) && activation == Some(token))
+        && deadline(expires).is_some_and(|expires| expires > now)
+}
+
+fn inherited_token() -> Option<OsString> {
+    let token = env::var_os("HYPRSPACE_LAUNCH_TOKEN");
+    fresh(
+        token.as_deref(),
+        env::var_os("XDG_ACTIVATION_TOKEN").as_deref(),
+        env::var_os("HYPRSPACE_LAUNCH_EXPIRES").as_deref(),
+        monotonic_ms(),
+    )
+    .then_some(token)
+    .flatten()
+}
+
+// Remove an earlier launch's correlation from a command's environment.
+fn forget_inherited_launch(command: &mut Command) {
+    if env::var_os("HYPRSPACE_LAUNCH_TOKEN")
+        .filter(|s| !s.is_empty())
+        .is_some_and(|previous| env::var_os("XDG_ACTIVATION_TOKEN") == Some(previous))
+    {
+        command.env_remove("XDG_ACTIVATION_TOKEN");
+    }
+    command
+        .env_remove("HYPRSPACE_LAUNCH_TOKEN")
+        .env_remove("HYPRSPACE_LAUNCH_EXPIRES");
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Route {
+    // A fresh context from the plugin. The payload may be a launcher's shell
+    // command line, which reaches a service launcher through PATH.
+    Context,
+    // A token already routed here. Only a service launcher named directly as
+    // the payload still runs through its shim.
+    Forwarded,
+}
+
+fn launch_command(
+    args: &[OsString],
+    token: &OsStr,
+    helper: &Path,
+    route: Route,
+) -> io::Result<Command> {
+    let shim = shim_directory(helper)?;
+    let paths = current_paths();
+    let service = Path::new(&args[0])
+        .file_name()
+        .filter(|name| args[0].as_bytes() == name.as_bytes())
+        .filter(|name| SERVICES.iter().any(|service| OsStr::new(service) == *name))
+        .map(|name| shim.join(name))
+        .filter(|path| valid_token(token) && route == Route::Forwarded && path.exists());
+    let mut command = Command::new(service.as_deref().unwrap_or(Path::new(&args[0])));
+    command.args(&args[1..]);
+    if !valid_token(token) {
+        forget_inherited_launch(&mut command);
+        command.env("PATH", paths_without(&shim, &paths)?);
+        return Ok(command);
+    }
+    let expires = match route {
+        Route::Forwarded => deadline(env::var_os("HYPRSPACE_LAUNCH_EXPIRES").as_deref()),
+        Route::Context => None,
+    }
+    .unwrap_or_else(|| monotonic_ms().saturating_add(LAUNCH_LIFETIME_MS));
+    command
+        .env("HYPRSPACE_LAUNCH_TOKEN", token)
+        .env("XDG_ACTIVATION_TOKEN", token)
+        .env("HYPRSPACE_LAUNCH_EXPIRES", expires.to_string())
+        .env("HL_INITIAL_WORKSPACE_TOKEN", "")
+        .env(
+            "PATH",
+            match route {
+                Route::Context => launch_paths(&shim, &paths)?,
+                Route::Forwarded => paths_without(&shim, &paths)?,
+            },
+        );
     Ok(command)
 }
 
@@ -121,11 +229,18 @@ fn payload_offset(name: &OsStr, args: &[OsString]) -> Option<usize> {
 
 fn forward_service(name: &OsStr, args: Vec<OsString>, helper: &Path) -> io::Result<()> {
     let original = original_service(name, helper)?;
-    let token = env::var_os("HYPRSPACE_LAUNCH_TOKEN").unwrap_or_default();
+    let token = inherited_token();
     let mut command = Command::new(original);
-    if let Some(split) = valid_token(&token)
-        .then(|| payload_offset(name, &args))
-        .flatten()
+    // The service and everything it starts run without these shims.
+    command.env(
+        "PATH",
+        paths_without(&shim_directory(helper)?, &current_paths())?,
+    );
+    if token.is_none() {
+        forget_inherited_launch(&mut command);
+    }
+    if let Some((token, split)) =
+        token.and_then(|token| Some((token, payload_offset(name, &args)?)))
     {
         command
             .args(&args[..split])
@@ -187,16 +302,19 @@ fn run() -> io::Result<()> {
     if payload.len() < 2 || payload[0] != "--" || payload[1].is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, USAGE));
     }
-    let token = if args.len() >= 2 && args[0] == "--context" {
-        consume_context(&args[1])
+    let (token, route) = if args.len() >= 2 && args[0] == "--context" {
+        (consume_context(&args[1]), Route::Context)
     } else if args.len() >= 2 && args[0] == "--launch-token" {
-        args[1].clone()
+        (args[1].clone(), Route::Forwarded)
     } else if args.first().is_some_and(|s| s == "--") {
-        consume_context(OsStr::new(&ipc::request("capture")))
+        (
+            consume_context(OsStr::new(&ipc::request("capture"))),
+            Route::Context,
+        )
     } else {
-        OsString::new()
+        (OsString::new(), Route::Context)
     };
-    Err(launch_command(&payload[1..], &token, &helper)?.exec())
+    Err(launch_command(&payload[1..], &token, &helper, route)?.exec())
 }
 
 fn main() {
@@ -218,6 +336,45 @@ mod tests {
         for token in ["", "has space", "new\nline", "é", &"a".repeat(129)] {
             assert!(!valid_token(OsStr::new(token)));
         }
+    }
+
+    #[test]
+    fn only_paired_unexpired_tokens_are_fresh() {
+        let token = Some(OsStr::new("token-1"));
+        let later = Some(OsStr::new("2000"));
+        assert!(fresh(token, token, later, 1999));
+        // The launched application consumed its activation token.
+        assert!(!fresh(token, None, later, 1999));
+        // A newer activation request replaced it.
+        assert!(!fresh(token, Some(OsStr::new("token-2")), later, 1999));
+        assert!(!fresh(token, token, later, 2000));
+        assert!(!fresh(token, token, None, 0));
+        assert!(!fresh(token, token, Some(OsStr::new("soon")), 0));
+        assert!(!fresh(None, None, later, 0));
+        assert!(!fresh(
+            Some(OsStr::new("bad token")),
+            Some(OsStr::new("bad token")),
+            later,
+            0
+        ));
+    }
+
+    #[test]
+    fn shims_leave_and_rejoin_path_once() {
+        let shim = Path::new("/opt/hyprspace/launch-bin");
+        let paths = OsStr::new("/opt/hyprspace/launch-bin:/usr/bin:/opt/hyprspace/launch-bin:/bin");
+        assert_eq!(
+            paths_without(shim, paths).unwrap(),
+            OsString::from("/usr/bin:/bin")
+        );
+        assert_eq!(
+            launch_paths(shim, paths).unwrap(),
+            OsString::from("/opt/hyprspace/launch-bin:/usr/bin:/bin")
+        );
+        assert_eq!(
+            paths_without(shim, OsStr::new("/usr/bin")).unwrap(),
+            OsString::from("/usr/bin")
+        );
     }
 
     #[test]

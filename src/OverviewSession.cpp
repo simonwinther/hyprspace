@@ -203,6 +203,9 @@ namespace hyprspace {
     }
 
     void COverviewSession::begin() {
+        // An open application menu would keep keyboard and pointer input
+        // through its grab while the overview hides it.
+        hooks::dismissWindowPopupGrab();
         m_pointerRestorePending = true;
         inputController().reset();
         closeHelp();
@@ -1560,14 +1563,18 @@ namespace hyprspace {
             bool       moved          = true;
             if (source->m_activeWorkspace == gesture.workspace) {
                 PHLWORKSPACE replacement;
-                for (const auto& reference : State::workspaceState()->workspaces()) {
-                    const auto candidate = reference.lock();
-                    if (valid(candidate) && candidate->m_monitor == source && !candidate->m_isSpecialWorkspace && candidate != gesture.workspace) {
-                        replacement = candidate;
-                        break;
+                // Another space's workspace would switch every output mid-drop.
+                if (spaces::enabled())
+                    replacement = spaces::fallbackWorkspace(source);
+                else
+                    for (const auto& reference : State::workspaceState()->workspaces()) {
+                        const auto candidate = reference.lock();
+                        if (valid(candidate) && candidate->m_monitor == source && !candidate->m_isSpecialWorkspace && candidate != gesture.workspace) {
+                            replacement = candidate;
+                            break;
+                        }
                     }
-                }
-                if (!replacement) {
+                if (!replacement && !spaces::enabled()) {
                     WORKSPACEID id = 1;
                     while (State::workspaceState()->query().id(id).run() || [&] {
                         const auto bound = Config::workspaceRuleMgr()->getBoundMonitorForWS(std::to_string(id));

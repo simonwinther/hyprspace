@@ -160,6 +160,7 @@ namespace {
         CHyprSignalListener renderPre;
         CHyprSignalListener renderStage;
         CHyprSignalListener monitorRemoved;
+        CHyprSignalListener monitorPreAdded;
         CHyprSignalListener monitorAdded;
         CHyprSignalListener workspaceActive;
         CHyprSignalListener configReloaded;
@@ -293,11 +294,7 @@ namespace {
     // means the overview and the switcher can be screenshotted at all, which
     // is the only way to show anyone what they look like.
     bool isSystemKey(xkb_keysym_t sym) {
-        if (sym == XKB_KEY_Print || sym == XKB_KEY_Sys_Req)
-            return true;
-
-        // XFree86 vendor keysyms: every media and hardware key lives here.
-        return sym >= 0x10080000 && sym <= 0x1008FFFF;
+        return systemKey(sym);
     }
 
     bool isScreenshotKey(xkb_keysym_t sym) {
@@ -961,6 +958,13 @@ namespace {
             hooks::renderPanels(MONITOR);
     }
 
+    // Restore the active space after the compositor's hotplug placement,
+    // including the part it defers to the next idle pass. A newer request
+    // replaces the pending one, so a burst of output events restores once.
+    void scheduleSpaceTopology() {
+        g_spaceTopology = g_pEventLoopManager->doLaterLock([] { spaces::topologyChanged(); });
+    }
+
     void onMonitorRemoved(PHLMONITOR monitor) {
         if (monitor) {
             diagnostics::inputs.erase(monitor->m_id);
@@ -972,7 +976,7 @@ namespace {
         if (g_switcher && g_switcher->monitor() == monitor)
             destroySwitcher();
         spaceSelector().refresh();
-        g_spaceTopology = g_pEventLoopManager->doLaterLock([] { spaces::topologyChanged(); });
+        scheduleSpaceTopology();
     }
 
     // -------------------------------------------------------- dispatchers ----
@@ -1274,10 +1278,15 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
     g_listeners.renderPre       = bus.render.pre.listen(onRenderPre);
     g_listeners.renderStage     = bus.render.stage.listen(onRenderStage);
     g_listeners.monitorRemoved  = bus.monitor.removed.listen(onMonitorRemoved);
+    g_listeners.monitorPreAdded = bus.monitor.preAdded.listen([](PHLMONITOR) {
+        // An output can be announced and then left disabled without an added
+        // event. The restore still has to end the hotplug window it opened.
+        scheduleSpaceTopology();
+    });
     g_listeners.monitorAdded    = bus.monitor.added.listen([](PHLMONITOR mon) {
         if (overviewLive() && config::overviewAllMonitors() && !mon->isMirror() && !overviewOn(mon))
             session().views.push_back(std::make_unique<COverview>(mon));
-        g_spaceTopology = g_pEventLoopManager->doLaterLock([] { spaces::topologyChanged(); });
+        scheduleSpaceTopology();
     });
     g_listeners.workspaceActive = bus.workspace.active.listen([](PHLWORKSPACE workspace) {
         // Direct Lua actions used by panels do not pass through the legacy
@@ -1294,7 +1303,7 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         hooks::reconcileDispatchers();
         spaces::reconcile();
         spaceSelector().refresh();
-        g_spaceTopology = g_pEventLoopManager->doLaterLock([] { spaces::topologyChanged(); });
+        scheduleSpaceTopology();
         session().cancelZoom();
         if (session().helpActive())
             session().helpOverlay()->refresh(true);
@@ -1328,11 +1337,21 @@ APICALL EXPORT PLUGIN_DESCRIPTION_INFO PLUGIN_INIT(HANDLE handle) {
         launch::install();
         spaces::topologyChanged();
     } catch (...) {
+        // Hyprland ejects a plugin whose init throws without calling
+        // PLUGIN_EXIT. Nothing installed above may outlive the library: the
+        // launch socket's event source and timer, the activation callbacks,
+        // the hooks, the deferred space restores and the bus listeners.
+        launch::uninstall();
         uninstallCaptureHooks();
-        hooks::uninstall();
-        spacehooks::uninstall();
+        g_spaceRebuild.reset();
+        g_spaceTopology.reset();
+        g_nativeWorkspaceSelection.reset();
         spaces::setTransitionCallbacks({}, {});
+        spacehooks::uninstall();
         spaces::shutdown();
+        hooks::uninstall();
+        g_listeners = {};
+        g_overviewSession.reset();
         throw;
     }
 

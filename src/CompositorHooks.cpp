@@ -19,6 +19,7 @@
 #include <hyprland/src/desktop/view/WLSurface.hpp>
 #include <hyprland/src/desktop/view/Window.hpp>
 #include <hyprland/src/desktop/view/LayerSurface.hpp>
+#include <hyprland/src/desktop/view/Popup.hpp>
 #include <hyprland/src/layout/LayoutManager.hpp>
 #include <hyprland/src/layout/algorithm/Algorithm.hpp>
 #include <hyprland/src/layout/algorithm/tiled/scrolling/ScrollingAlgorithm.hpp>
@@ -32,6 +33,7 @@
 #include <hyprland/src/pointer/cursor/CursorShapeOverrideController.hpp>
 #include <hyprland/src/protocols/LayerShell.hpp>
 #include <hyprland/src/protocols/InputMethodV2.hpp>
+#include <hyprland/src/protocols/XDGShell.hpp>
 #include <hyprland/src/state/MonitorState.hpp>
 #include <hyprland/src/plugins/HookSystem.hpp>
 #include <hyprland/src/plugins/PluginSystem.hpp>
@@ -53,6 +55,7 @@ namespace hyprspace::hooks {
         CFunctionHook *                 closestPositionHook = nullptr, *cursorMovedHook = nullptr;
         double                          axisScale             = 1.0;
         bool                            keyRelease            = false;
+        bool                            systemKeyEvent        = false;
         bool                            deviceMotion          = false;
         bool                            confineRelativeMotion = false;
         std::optional<SBoxF>            absoluteConfinement;
@@ -284,6 +287,14 @@ namespace hyprspace::hooks {
             friend auto member(SDragThreshold);
         };
         template struct CAccess<SDragThreshold, &Layout::Supplementary::CDragStateController::m_dragThresholdReached>;
+        struct SPopupGrab {
+            friend auto member(SPopupGrab);
+        };
+        template struct CAccess<SPopupGrab, &CXDGShellProtocol::m_grab>;
+        struct SGrabSurfaces {
+            friend auto member(SGrabSurfaces);
+        };
+        template struct CAccess<SGrabSurfaces, &CSeatGrab::m_surfs>;
         std::optional<std::array<std::string, 2>> savedCursor;
         std::string                               installedCursor;
         SP<CEventLoopTimer>                       resizeTimer;
@@ -531,12 +542,19 @@ namespace hyprspace::hooks {
         }
 
         bool onKey(CKeybindManager* self, std::any event, SP<IKeyboard> keyboard) {
-            using Fn                                     = bool (*)(CKeybindManager*, std::any, SP<IKeyboard>);
-            const auto                          original = reinterpret_cast<Fn>(keyHook->m_original);
-            const auto                          e        = std::any_cast<IKeyboard::SKeyEvent>(event);
-            const bool                          pressed  = e.state == WL_KEYBOARD_KEY_STATE_PRESSED;
-            const bool                          previous = std::exchange(keyRelease, !pressed);
-            const Hyprutils::Utils::CScopeGuard restore([previous] { keyRelease = previous; });
+            using Fn            = bool (*)(CKeybindManager*, std::any, SP<IKeyboard>);
+            const auto original = reinterpret_cast<Fn>(keyHook->m_original);
+            const auto e        = std::any_cast<IKeyboard::SKeyEvent>(event);
+            const bool pressed  = e.state == WL_KEYBOARD_KEY_STATE_PRESSED;
+            const auto sym      = keyboard->m_xkbSymState ? xkb_state_key_get_one_sym(keyboard->m_xkbSymState, e.keycode + 8) : XKB_KEY_NoSymbol;
+            const bool previous = std::exchange(keyRelease, !pressed);
+            // A system key keeps its native binding, but that binding never
+            // acts on the overview's hovered or selected tile.
+            const bool                          previousSystem = std::exchange(systemKeyEvent, systemKey(sym));
+            const Hyprutils::Utils::CScopeGuard restore([previous, previousSystem] {
+                keyRelease     = previous;
+                systemKeyEvent = previousSystem;
+            });
             pruneKeys();
             const bool owned = ownsKeyboard && ownsKeyboard();
             if (session().helpActive())
@@ -562,7 +580,6 @@ namespace hyprspace::hooks {
                 const bool pass = original(self, event, keyboard);
                 return pass && !saved.suppressed;
             }
-            const auto sym  = keyboard->m_xkbSymState ? xkb_state_key_get_one_sym(keyboard->m_xkbSymState, e.keycode + 8) : XKB_KEY_NoSymbol;
             const auto mods = g_pInputManager->getModsFromAllKBs();
             if (pressed && it != keys.end()) {
                 if (it->ui && !it->oneShot && owned && inputController().epoch() == it->uiEpoch)
@@ -775,6 +792,33 @@ namespace hyprspace::hooks {
         return ownsKeyboard && ownsKeyboard();
     }
 
+    bool dismissWindowPopupGrab() {
+        const auto grab = g_pSeatManager->m_seatGrab;
+        if (!grab || !PROTO::xdgShell || grab != PROTO::xdgShell.get()->*member(SPopupGrab{}))
+            return false;
+        // The grab holds each popup and its parent surface. A window's menu
+        // ends; a menu of a panel or other layer surface keeps native input.
+        const auto windowOwner = [](const WP<CWLSurfaceResource>& weak) -> PHLWINDOW {
+            const auto surface = Desktop::View::CWLSurface::fromResource(weak.lock());
+            const auto view    = surface ? surface->view() : nullptr;
+            if (const auto popup = view ? Desktop::View::CPopup::fromView(view) : nullptr) {
+                const auto owner = popup->getT1Owner();
+                return owner ? Desktop::View::CWindow::fromView(owner->view()) : nullptr;
+            }
+            return view ? Desktop::View::CWindow::fromView(view) : nullptr;
+        };
+        const auto& surfaces = grab.get()->*member(SGrabSurfaces{});
+        if (surfaces.empty() || !std::ranges::all_of(surfaces, [&](const auto& surface) { return windowOwner(surface) != nullptr; }))
+            return false;
+        // Ending a grab refocuses by follow_mouse, which can pick whatever lies
+        // under the pointer. The menu's own window keeps keyboard focus.
+        const auto focused = Desktop::focusState()->window();
+        g_pSeatManager->setGrab(nullptr);
+        if (Desktop::View::validMapped(focused) && Desktop::focusState()->window() != focused)
+            Desktop::focusState()->rawWindowFocus(focused, Desktop::FOCUS_REASON_OTHER);
+        return true;
+    }
+
     bool inspectionInputHeld() {
         return std::ranges::any_of(keys, [](const auto& key) {
             return (key.inspection == EInspectionKey::LEFT || key.inspection == EInspectionKey::RIGHT || key.inspection == EInspectionKey::UP ||
@@ -812,7 +856,7 @@ namespace hyprspace::hooks {
             if (command.handled() &&
                 !(legacy && (command.action == EInputAction::Prefix || command.action == EInputAction::NextMatch || command.action == EInputAction::Help)))
                 return std::unexpected(setting + " cannot replace an overview navigation key");
-            if (sym == XKB_KEY_Print || sym == XKB_KEY_Sys_Req || (sym >= 0x10080000 && sym <= 0x1008FFFF))
+            if (systemKey(sym))
                 return std::unexpected(setting + " cannot replace a system key");
             return {};
         }
@@ -1214,7 +1258,8 @@ namespace hyprspace::hooks {
                         CKeepLayerKeyboard keepLayer(!owned);
                         launch::duringCommand(point, [&] {
                             const auto execute = [&] {
-                                session().establishTarget();
+                                if (!targetlessDispatcher(name) && !systemKeyEvent)
+                                    session().establishTarget();
                                 before          = Desktop::focusState()->window();
                                 const auto mon  = Desktop::focusState()->monitor();
                                 beforeWorkspace = mon ? (mon->m_activeSpecialWorkspace ? mon->m_activeSpecialWorkspace : mon->m_activeWorkspace) : nullptr;
@@ -1302,6 +1347,7 @@ namespace hyprspace::hooks {
         cursorRenderingHook                   = nullptr;
         axisScale                             = 1.0;
         keyRelease                            = false;
+        systemKeyEvent                        = false;
         deviceMotion                          = false;
         confineRelativeMotion                 = false;
         absoluteConfinement.reset();

@@ -3,6 +3,7 @@
 #include <cerrno>
 #include <chrono>
 #include <cstring>
+#include <format>
 #include <fstream>
 #include <fcntl.h>
 #include <sys/stat.h>
@@ -48,6 +49,16 @@ namespace hyprspace::spaces {
             }
         }
 
+        bool syncDirectory(const std::filesystem::path& file, std::string* error) {
+            const auto directory = open(file.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+            if (directory < 0)
+                return failure(error, std::strerror(errno));
+            const auto synced = fsync(directory);
+            const auto code   = errno;
+            close(directory);
+            return synced == 0 || failure(error, std::strerror(code));
+        }
+
         bool atomicWrite(const std::filesystem::path& file, const std::string& contents, std::string* error) {
             auto temporary  = file.string() + ".XXXXXX";
             int  descriptor = mkstemp(temporary.data());
@@ -82,13 +93,32 @@ namespace hyprspace::spaces {
                 cleanup();
                 return failure(error, message);
             }
-            const auto directory = open(file.parent_path().c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
-            if (directory < 0)
-                return failure(error, std::strerror(errno));
-            const auto synced = fsync(directory);
-            const auto code   = errno;
-            close(directory);
-            return synced == 0 || failure(error, std::strerror(code));
+            return syncDirectory(file, error);
+        }
+
+        // `<path>.<label>-<UTC time>`, never naming an existing file.
+        std::filesystem::path besidePath(const std::filesystem::path& path, std::string_view label) {
+            const auto            time      = std::format("{:%Y%m%dT%H%M%SZ}", std::chrono::floor<std::chrono::seconds>(std::chrono::system_clock::now()));
+            const auto            base      = path.string() + "." + std::string(label) + "-" + time;
+            std::filesystem::path candidate = base;
+            std::error_code       code;
+            for (size_t suffix = 2; std::filesystem::exists(candidate, code) || code; ++suffix) {
+                if (code)
+                    return {};
+                candidate = base + "-" + std::to_string(suffix);
+            }
+            return candidate;
+        }
+
+        // Nothing when the file system cannot tell whether `path` exists.
+        std::optional<bool> present(const std::filesystem::path& path, std::string* error) {
+            std::error_code code;
+            const bool      found = std::filesystem::exists(path, code);
+            if (code) {
+                failure(error, code.message());
+                return std::nullopt;
+            }
+            return found;
         }
 
         int64_t integer(const nlohmann::json& value) {
@@ -225,13 +255,78 @@ namespace hyprspace::spaces {
                 if (!atomicWrite(backup, *previous, error))
                     return false;
             } else {
-                const auto previousBackup = readState(backup, &ignored);
-                if ((!previousBackup || !decode(*previousBackup, nullptr)) && !atomicWrite(backup, contents, error))
+                // Unreadable state is moved aside, never written over: neither
+                // file is replaced by a model that could not be built from it.
+                const auto primary = present(file, error);
+                if (!primary || (*primary && !preserveUnreadable(file, error)))
                     return false;
+                const auto previousBackup = readState(backup, &ignored);
+                if (!previousBackup || !decode(*previousBackup, nullptr)) {
+                    const auto saved = present(backup, error);
+                    if (!saved || (*saved && !preserveUnreadable(backup, error)))
+                        return false;
+                    if (!atomicWrite(backup, contents, error))
+                        return false;
+                }
             }
             return atomicWrite(file, contents, error);
         } catch (const std::exception& exception) {
             return failure(error, exception.what());
+        }
+    }
+
+    std::optional<std::filesystem::path> preserveUnreadable(const std::filesystem::path& path, std::string* error) {
+        const auto destination = besidePath(path, "unreadable");
+        if (destination.empty()) {
+            failure(error, "cannot name a place for unreadable space state");
+            return std::nullopt;
+        }
+        std::error_code code;
+        std::filesystem::rename(path, destination, code);
+        if (code) {
+            failure(error, "cannot move unreadable space state aside: " + code.message());
+            return std::nullopt;
+        }
+        if (!syncDirectory(destination, error))
+            return std::nullopt;
+        return destination;
+    }
+
+    std::optional<std::vector<std::filesystem::path>> quarantine(const std::filesystem::path& file, std::string* error) {
+        std::vector<std::filesystem::path> moved;
+        if (file.empty() || !file.is_absolute())
+            return moved;
+        for (const auto& path : {file, std::filesystem::path(file.string() + ".bak")}) {
+            const auto found = present(path, error);
+            if (!found)
+                return std::nullopt;
+            if (!*found)
+                continue;
+            const auto destination = preserveUnreadable(path, error);
+            if (!destination)
+                return std::nullopt;
+            moved.push_back(*destination);
+        }
+        return moved;
+    }
+
+    std::optional<std::filesystem::path> saveSnapshot(const std::filesystem::path& file, std::string_view label, const CSpaceModel& model, std::string* error) {
+        if (!file.is_absolute()) {
+            failure(error, "space state path must be absolute");
+            return std::nullopt;
+        }
+        try {
+            const auto destination = besidePath(file, label);
+            if (destination.empty()) {
+                failure(error, "cannot name a space state snapshot");
+                return std::nullopt;
+            }
+            if (!atomicWrite(destination, serialize(model).dump(2) + '\n', error))
+                return std::nullopt;
+            return destination;
+        } catch (const std::exception& exception) {
+            failure(error, exception.what());
+            return std::nullopt;
         }
     }
 

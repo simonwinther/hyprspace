@@ -196,4 +196,20 @@ static void testInputModel() {
         const auto command = input.key(binding.key, 0, std::string(1, binding.key));
         CHECK(command.action == (inputActionAvailable(binding.action, EInputContext::Windows) ? binding.action : EInputAction::UnknownPrefix));
     }
+
+    section("input: system keys and target-free native dispatchers never choose an overview tile");
+    for (const uint32_t sym :
+         std::initializer_list<uint32_t>{XKB_KEY_Print, XKB_KEY_Sys_Req, 0x1008FF13u /* XF86AudioRaiseVolume */, 0x1008FF11u /* XF86AudioLowerVolume */,
+                                         0x1008FF14u /* XF86AudioPlay */, 0x1008FF02u /* XF86MonBrightnessUp */}) {
+        CHECK(systemKey(sym));
+        input.sync({});
+        CHECK(!input.key(sym, 0, "").handled());
+    }
+    for (const uint32_t sym : std::initializer_list<uint32_t>{XKB_KEY_Return, XKB_KEY_Escape, XKB_KEY_j, XKB_KEY_space, XKB_KEY_F1, XKB_KEY_Super_L})
+        CHECK(!systemKey(sym));
+    for (const auto name : {"exec", "execr", "global", "pass", "sendshortcut", "sendkeystate", "dpms", "submap", "event", "forceidle", "exit", "forcerendererreload",
+                            "releaseinputcapture"})
+        CHECK(targetlessDispatcher(name));
+    for (const auto name : {"workspace", "movetoworkspace", "killactive", "togglefloating", "fullscreen", "focusmonitor", "layoutmsg", "pin", "", "Exec", "exec "})
+        CHECK(!targetlessDispatcher(name));
 }

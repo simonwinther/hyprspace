@@ -42,4 +42,10 @@ namespace hyprspace::hooks {
     std::optional<SScrollViewport> scrollingViewport(const SOverviewTarget& target);
     bool                           panWorkspace(const SOverviewTarget& target, double distance);
     bool                           stepWorkspace(const SOverviewTarget& target, int direction, bool fromSelection);
+
+    // An application's xdg-popup grab owns the keyboard and pointer, so a menu
+    // hidden by the overview would receive its arrows and Enter. End such a
+    // grab (the client receives popup_done) and keep the menu window focused.
+    // Layer-shell menus, focus grabs and input capture retain native input.
+    bool dismissWindowPopupGrab();
 } // namespace hyprspace::hooks

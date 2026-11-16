@@ -789,6 +789,72 @@ bindm = SUPER,mouse:273,resizewindow
         self.check(
             "Waybar on a reserved bottom layer stays visible and receives native pointer clicks"
         )
+        self.application_menu()
+        self.system_keys()
+
+    def application_menu(self):
+        # An application's menu holds an xdg-popup grab over keyboard and
+        # pointer. Opening the overview ends that grab instead of feeding the
+        # hidden menu arrows and Enter, and the menu's window keeps focus.
+        self.setup("dwindle", 0, 1)
+        marker = self.root / "application-menu"
+        for suffix in ("popup", "closed", "action"):
+            Path(f"{marker}.{suffix}").unlink(missing_ok=True)
+        self.env["HS_MENU_FILE"] = str(marker)
+        try:
+            self.spawn(["python3", str(self.client), "hs-menu"])
+        finally:
+            self.env.pop("HS_MENU_FILE")
+        window = wait_for(lambda: self.windows().get("hs-menu"))
+        self.ctl("dispatch", "focuswindow", "address:" + window["address"])
+        self.move(self.point(self.windows()["hs-menu"], 0.5, 0.5))
+        self.button(1, 273)
+        self.button(0, 273)
+        wait_for(Path(f"{marker}.popup").exists)
+        time.sleep(0.2)
+        assert not Path(f"{marker}.closed").exists()
+        self.ctl("dispatch", "hyprspace:overview", "on")
+        wait_for(lambda: self.status()["live"] and self.status()["keyboard_owned"])
+        wait_for(Path(f"{marker}.closed").exists)
+        assert self.data("activewindow")["address"] == window["address"]
+        log = self.root / "input.log"
+        before = log.stat().st_size if log.exists() else 0
+        self.run("wtype", "-k", "Down", "-k", "Return")
+        time.sleep(0.3)
+        assert not Path(f"{marker}.action").exists()
+        added = log.read_text()[before:] if log.exists() else ""
+        assert "hs-menu" not in added, added
+        self.close()
+        self.check("opening the overview ends an application menu's grab instead of passing it keyboard input")
+
+    def system_keys(self):
+        # Volume and media keys keep their native bindings in the overview,
+        # but never activate the tile under the pointer behind it.
+        self.setup("dwindle", 0, 1)
+        self.ctl("dispatch", "movetoworkspacesilent", f'14,address:{self.windows()["hs-C"]["address"]}')
+        marker = self.root / "system-key"
+        marker.unlink(missing_ok=True)
+        self.ctl("keyword", "bind", f",XF86AudioRaiseVolume,exec,touch {marker}")
+        try:
+            self.ctl("dispatch", "hyprspace:overview", "on")
+            wait_for(lambda: self.status()["keyboard_owned"])
+            time.sleep(0.15)
+            self.move(self.preview_point("hs-C"))
+            assert self.status()["target"]["workspace"] == 14, self.status()["target"]
+            outputs = {m["name"]: m["activeWorkspace"]["id"] for m in self.data("monitors")}
+            focus = self.data("activewindow")["address"]
+            self.run("wtype", "-k", "XF86AudioRaiseVolume")
+            wait_for(marker.exists)
+            time.sleep(0.1)
+            assert self.status()["live"]
+            assert {m["name"]: m["activeWorkspace"]["id"] for m in self.data("monitors")} == outputs
+            assert self.data("activewindow")["address"] == focus
+            self.run("wtype", "-k", "Escape")
+            wait_for(lambda: not self.status()["live"])
+            assert {m["name"]: m["activeWorkspace"]["id"] for m in self.data("monitors")} == outputs
+        finally:
+            self.ctl("keyword", "unbind", ",XF86AudioRaiseVolume")
+        self.check("system keys run their native binding in the overview without switching to the hovered workspace")
 
     @staticmethod
     def protocol(process, message):
