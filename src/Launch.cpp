@@ -317,7 +317,8 @@ namespace hyprspace::launch {
             const bool desktop = spaces::enabled() && !spaces::nativeDefault() && !session().live();
             if (!target && desktop) {
                 const auto monitor     = ws ? ws->m_monitor.lock() : Desktop::focusState()->monitor();
-                const auto destination = ws ? ws : monitor ? monitor->m_activeWorkspace : nullptr;
+                const auto visible     = monitor ? (monitor->m_activeSpecialWorkspace ? monitor->m_activeSpecialWorkspace : monitor->m_activeWorkspace) : nullptr;
+                const auto destination = ws ? ws : visible;
                 if (destination && monitor) {
                     const auto box = monitor->logicalBoxMinusReserved();
                     target =

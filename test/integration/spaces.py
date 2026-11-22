@@ -3,6 +3,7 @@
 import json
 import shlex
 import subprocess
+import time
 from pathlib import Path
 
 
@@ -605,6 +606,18 @@ def run(s, wait_for):
     assert state(s)["active"] == work and s.data("activewindow")["address"] == focus_before
     assert {m["name"]: m["activeWorkspace"]["id"] for m in s.data("monitors")} == outputs_before
     s.check("delayed overview launches and ordinary desktop exec retain their source space without switching outputs or stealing focus")
+
+    # A visible special workspace covers the output, so a desktop exec must
+    # open inside it rather than behind it on the regular workspace.
+    s.ctl("dispatch", "togglespecialworkspace", "notes")
+    shown = wait_for(lambda: next((m["specialWorkspace"]["id"] for m in s.data("monitors")
+                                   if m["focused"] and m["specialWorkspace"]["id"]), None))
+    s.ctl("dispatch", "exec", shlex.join(("python3", str(s.client), "hs-space-special-desktop")))
+    wait_for(lambda: s.windows().get("hs-space-special-desktop"))
+    time.sleep(0.3)
+    assert s.windows()["hs-space-special-desktop"]["workspace"]["id"] == shown
+    s.ctl("dispatch", "togglespecialworkspace", "notes")
+    s.check("ordinary desktop exec opens inside the visible special workspace")
 
     # Prove a real dlclose/dlopen cycle, including a pin whose owner is hidden.
     s.close()
